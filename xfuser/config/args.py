@@ -345,6 +345,7 @@ class xFuserArgs:
     output_directory: str = "."
     input_images: Optional[List[str]] = None
     resize_input_images: bool = False
+    ref_image_size: str = "max"
     task: Optional[str] = None
     batch_size: Optional[int] = None
     dataset_path: Optional[str] = None
@@ -1488,6 +1489,15 @@ class xFuserArgs:
             default=False,
             action="store_true",
             help="Whether to resize and crop the input image(s) to the specified width and height.",
+        )
+        parser.add_argument(
+            "--ref_image_size",
+            choices=["max", "match"],
+            default="max",
+            help=(
+                "MiniMax-H3-Ref2VA image reference sizing: 'max' keeps the model's 2048px short edge; "
+                "'match' scales one reference down to the generation's pixel area without upscaling."
+            ),
         )
         parser.add_argument(
             "--task", default=None, help="Task to perform. Only applicable if the model supports multiple tasks."

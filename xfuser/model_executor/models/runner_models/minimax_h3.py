@@ -4,6 +4,7 @@ import copy
 import dataclasses
 import functools
 import inspect
+import math
 import os
 from dataclasses import dataclass
 from types import MethodType, SimpleNamespace
@@ -64,6 +65,9 @@ _SUPPORTED_ATTN_BACKENDS = frozenset(
         AttentionBackendType.CUDNN,
         AttentionBackendType.SDPA,
         AttentionBackendType.NVTE_FP8,
+        # SageAttention2（int8 量化 kernel）：USP 的 _trim_trailing_kv_padding 在 all-to-all 后
+        # 裁掉 K/V 的 trailing pad、query 保持全长，sage 按 S_q != S_k dense 计算（同 kDiT 生产路径）。
+        AttentionBackendType.SAGE,
     }
 ) | (AITER_MHA_V4_ONLY_BACKEND_SET - _UNSERVED_MHA_V4_BACKENDS)
 _FASTH3_ATTN_BACKENDS = VSA_H3_BACKENDS
@@ -1471,23 +1475,82 @@ class xFuserMiniMaxH3Ref2VAModel(xFuserMiniMaxH3Model):
             self.settings.model_name,
             workflow="ref2va",
         )
-        transformer = xFuserMiniMaxH3Transformer3DWrapper.from_pretrained(
-            self.settings.model_name,
-            dtype=torch.bfloat16,
-            **self.loader.checkpoint_request("transformer_ref").from_pretrained_kwargs(),
-            attention_backend=_parse_attention_backend(
-                getattr(self.config, "attention_backend", None),
-                "attention backend",
-            ),
+
+        # ComfyUI 单卡量化单文件加载（环境变量驱动）：显存受限时直接复用生产的
+        # int8_convrot DiT / nvfp4_awq TE 单文件，量化态常驻、不物化 bf16。
+        comfy_dit = os.environ.get("XDIT_H3_COMFY_DIT")
+        comfy_te = os.environ.get("XDIT_H3_COMFY_TE")
+        attn_backend = _parse_attention_backend(
+            getattr(self.config, "attention_backend", None),
+            "attention backend",
         )
+
+        if comfy_dit:
+            transformer = self._load_comfy_dit_int8(comfy_dit, attn_backend, xFuserMiniMaxH3Transformer3DWrapper)
+        else:
+            transformer = xFuserMiniMaxH3Transformer3DWrapper.from_pretrained(
+                self.settings.model_name,
+                dtype=torch.bfloat16,
+                **self.loader.checkpoint_request("transformer_ref").from_pretrained_kwargs(),
+                attention_backend=attn_backend,
+            )
         pipe.update_components(transformer_ref=transformer)
+
+        if comfy_te:
+            pipe.update_components(text_encoder=self._load_comfy_te_nvfp4(comfy_te))
+
         _load_minimax_h3_components(pipe)
         pipe.transformer_ref.fuse_qkv_projections()
         pipe.text_encoder.lm_head = None
-        self._parallelize_text_encoder(pipe.text_encoder)
+        if not comfy_te:
+            self._parallelize_text_encoder(pipe.text_encoder)
         _count_steps_as_forwards(pipe.scheduler)
         _count_steps_as_forwards(pipe.audio_scheduler)
         return pipe
+
+    def _load_comfy_dit_int8(self, checkpoint_path, attn_backend, wrapper_cls):
+        """ComfyUI int8_convrot DiT 单文件 → xFuser wrapper（meta 构建 + fuse + 量化常驻装配）。"""
+        from accelerate import init_empty_weights
+        from xfuser.comfy_quant import load_h3_dit_single_file_int8, load_h3_turbo_lora
+
+        cfg = wrapper_cls.load_config(self.settings.model_name, subfolder="transformer_ref")
+        kwargs = {k: v for k, v in cfg.items() if not k.startswith("_")}
+        if isinstance(kwargs.get("patch_size"), list):
+            kwargs["patch_size"] = tuple(kwargs["patch_size"])
+        with init_empty_weights():
+            transformer = wrapper_cls(attention_backend=attn_backend, **kwargs)
+        transformer.fuse_qkv_projections()
+        transformer = load_h3_dit_single_file_int8(checkpoint_path, transformer, out_dtype=torch.bfloat16)
+        # 生产少步语义：挂 turbo LoRA 低秩旁路（ComfyUI 格式，对齐 ComfyUI 运行时挂载，不融合进量化权重）。
+        lora_path = os.environ.get("XDIT_H3_COMFY_LORA")
+        if lora_path:
+            strength = float(os.environ.get("XDIT_H3_COMFY_LORA_STRENGTH", "1.0"))
+            load_h3_turbo_lora(lora_path, transformer, strength=strength)
+        from xfuser.model_executor.models.transformers.transformer_minimax_h3 import enable_minimax_h3_fusion
+
+        enable_minimax_h3_fusion(transformer)
+        return transformer
+
+    def _load_comfy_te_nvfp4(self, checkpoint_path):
+        """ComfyUI nvfp4_awq TE 单文件 → Qwen3VL（量化常驻，截到 H3 条件深度 50 层）。"""
+        from transformers import Qwen3VLForConditionalGeneration
+        from xfuser.comfy_quant import load_h3_text_encoder_single_file_nvfp4, patch_h3_te_conditioning
+
+        # 50 层 + Identity final norm 时 hidden_states[50] 已是 pre-norm 残差，放宽 diffusers 层数校验。
+        patch_h3_te_conditioning()
+
+        def _prepare(m):
+            m.lm_head = torch.nn.Identity()
+            m.model.language_model.norm = torch.nn.Identity()
+
+        return load_h3_text_encoder_single_file_nvfp4(
+            checkpoint_path,
+            Qwen3VLForConditionalGeneration,
+            dtype=torch.bfloat16,
+            num_hidden_layers=50,
+            prepare_model=_prepare,
+            config_dir=os.environ.get("XDIT_H3_COMFY_TE_CONFIG"),
+        )
 
     def _run_pipe(self, input_args: dict) -> DiffusionOutput:
         from diffusers.modular_pipelines.minimax_h3 import MiniMaxH3ImageReference
@@ -1501,17 +1564,35 @@ class xFuserMiniMaxH3Ref2VAModel(xFuserMiniMaxH3Model):
         images = input_args.get("input_images") or []
         if not images:
             raise ValueError("MiniMax-H3 Ref2VA currently requires at least one image reference.")
+
+        # match 对齐 ComfyUI 单图的“目标面积、只缩小”语义；max 完全保留 Diffusers 原路径。
+        ref_image_size = input_args.get("ref_image_size", "max")
+        if ref_image_size == "match":
+            if len(images) != 1:
+                raise ValueError("MiniMax-H3 Ref2VA ref_image_size='match' currently requires exactly one image.")
+            source_width, source_height = images[0].size
+            scale = min(
+                1.0,
+                math.sqrt((input_args["width"] * input_args["height"]) / (source_width * source_height)),
+            )
+            original_short_edge = self.pipe.config.reference_image_short_edge
+            self.pipe.config.reference_image_short_edge = min(source_width, source_height) * scale
+
         references = [MiniMaxH3ImageReference(image=image) for image in images]
-        state = self.pipe(
-            prompt=prompt,
-            references=references,
-            height=input_args["height"],
-            width=input_args["width"],
-            num_frames=input_args["num_frames"],
-            num_inference_steps=input_args["num_inference_steps"],
-            generator=torch.Generator(device=get_device_name()).manual_seed(input_args["seed"]),
-            output_type="pt",
-        )
+        try:
+            state = self.pipe(
+                prompt=prompt,
+                references=references,
+                height=input_args["height"],
+                width=input_args["width"],
+                num_frames=input_args["num_frames"],
+                num_inference_steps=input_args["num_inference_steps"],
+                generator=torch.Generator(device=get_device_name()).manual_seed(input_args["seed"]),
+                output_type="pt",
+            )
+        finally:
+            if ref_image_size == "match":
+                self.pipe.config.reference_image_short_edge = original_short_edge
         return MiniMaxH3DiffusionOutput(
             videos=self._decoded_videos_to_frames(state.get("videos")),
             audio=state.get("audio"),

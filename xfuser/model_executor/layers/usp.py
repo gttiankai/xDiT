@@ -1,5 +1,6 @@
 # This file implements USP with torch version >= '2.5.0'
 import functools
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -72,6 +73,8 @@ _HEAD_BALANCE_BACKENDS = attention_registry.types_where(head_balanced=True)
 
 _FP8_NCCL_NEEDS_VIEW = not version_at_least(torch.__version__, "2.11.0")
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e4m3fnuz, torch.float8_e5m2, torch.float8_e5m2fnuz)
+# XDIT_FP8_COMM=1：Ulysses all-to-all 走独立的 per-token FP8 通信路径（仅开关打开时触发，原 bf16 逻辑不变）。
+_FP8_COMM = os.environ.get("XDIT_FP8_COMM", "0").lower() in ("1", "true", "yes", "on")
 _warned_fp8_comms_missing_attn = False
 logger = init_logger(__name__)
 
@@ -151,6 +154,12 @@ def _maybe_wait(tensor: torch.Tensor) -> torch.Tensor:
 def _sdpa_all_to_all_single(x):
     x_shape = x.shape
     x_dtype = x.dtype
+    # XDIT_FP8_COMM=1：通用分离式 FP8 回退（per-token 量化 + scale 分离 + 单次 all_to_all_single）。
+    # combined-QKV 与 output 在各自入口走真融合 pack/unpack；其余路径保留此实现。
+    if _FP8_COMM and x_dtype == torch.bfloat16 and get_ulysses_parallel_world_size() > 1:
+        from xfuser.model_executor.layers.fp8_a2a import fp8_all_to_all_single
+
+        return fp8_all_to_all_single(x, PROCESS_GROUP.ULYSSES_PG)
     x = x.flatten()
     # NCCL does not support FP8 collectives before PyTorch 2.11, view as uint8 (same width) for the transfer.
     if _FP8_NCCL_NEEDS_VIEW and x_dtype in _FP8_DTYPES:
@@ -188,6 +197,12 @@ def _combined_qkv_all_to_all(q, k, v, *extra):
     assert q.ndim == 4, f"q must have 4 dimensions, got {q.ndim}"
     b, h, s, d = q.shape
     assert h % world_size == 0, f"h must be divisible by world_size, got {h} and {world_size}"
+
+    # 仅在显式开启 FP8 且无额外随路张量时，融合量化与两侧 dst_rank 重排，省去 bf16 permute 拷贝。
+    if _FP8_COMM and not extra and q.dtype == k.dtype == v.dtype == torch.bfloat16:
+        from xfuser.model_executor.layers.fp8_a2a import fp8_combined_qkv_all_to_all
+
+        return fp8_combined_qkv_all_to_all(q, k, v, PROCESS_GROUP.ULYSSES_PG)
 
     n = 3 + len(extra)
     # [n, b, h, s, d]
@@ -312,6 +327,12 @@ def _ft_c_output_all_to_all(x):
     assert x.ndim == 4, "x must have 4 dimensions, got {}".format(x.ndim)
     b, h, s, d = x.shape
     assert s % world_size == 0, "s must be divisible by world_size, got {} and {}".format(s, world_size)
+
+    # FP8 开关开启时直接以融合 kernel 完成量化、seq 重排与接收后的 head 拼接。
+    if _FP8_COMM and x.dtype == torch.bfloat16:
+        from xfuser.model_executor.layers.fp8_a2a import fp8_output_all_to_all
+
+        return fp8_output_all_to_all(x, PROCESS_GROUP.ULYSSES_PG)
 
     x = x.permute(2, 0, 1, 3).contiguous()
     x = _sdpa_all_to_all_single(x)

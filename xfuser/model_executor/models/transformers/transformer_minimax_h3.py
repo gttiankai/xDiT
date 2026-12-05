@@ -6,10 +6,13 @@ from typing import Any
 
 import torch
 
+from diffusers.models.activations import SwiGLU
 from diffusers.models.transformers.transformer_minimax_h3 import (
     MINIMAX_H3_MODALITY_NUM,
+    MiniMaxH3Attention,
     MiniMaxH3AttnProcessor,
     MiniMaxH3Transformer3DModel,
+    MiniMaxH3TransformerBlock,
     MiniMaxH3TransformerOutput,
     _apply_rotary_emb,
 )
@@ -30,6 +33,14 @@ from xfuser.model_executor.layers.fused_qk_rope_flydsl import (
     _HAS_FLYDSL,
     flydsl_fused_qk_norm_rope,
     prepare_neox_rope_tables,
+)
+from xfuser.model_executor.layers.minimax_h3_fused import (
+    TRITON_AVAILABLE,
+    fused_qk_norm_rope,
+    fused_rms_norm,
+    fused_swiglu_proj,
+    indexed_gate_add_,
+    indexed_scale_shift_,
 )
 from xfuser.model_executor.layers import usp_sdma
 from xfuser.model_executor.layers.usp import (
@@ -152,6 +163,7 @@ class xFuserMiniMaxH3AttnProcessor(MiniMaxH3AttnProcessor):
         self.use_ulysses_parallel_attention = use_ulysses_parallel_attention
         self.attention_kwargs = attention_kwargs
         self.backend = backend
+        self.use_triton_fusion = False
         self.use_vsa_h3 = use_fasth3_vsa and backend in VSA_H3_BACKENDS
         # For the token refiner, which attends a few hundred text tokens: too few KV blocks for
         # Sol-Attn's routing threshold to mean anything. Resolved per call, since None defers to
@@ -251,7 +263,11 @@ class xFuserMiniMaxH3AttnProcessor(MiniMaxH3AttnProcessor):
                 rotary_dim=rotary_emb[0].shape[-1],
                 neox_tables=(rotary_emb[2], rotary_emb[3]),
             )
+        elif self.use_triton_fusion and rotary_emb is not None:
+            query = fused_qk_norm_rope(query, attn.norm_q.weight, *rotary_emb, attn.norm_q.eps)
+            key = fused_qk_norm_rope(key, attn.norm_k.weight, *rotary_emb, attn.norm_k.eps)
         else:
+            # 未启用融合时保留 Diffusers 原始 eager 路径。
             query = attn.norm_q(query)
             key = attn.norm_k(key)
 
@@ -297,6 +313,64 @@ class xFuserMiniMaxH3SdmaAttnProcessor(xFuserMiniMaxH3AttnProcessor):
                 hidden_states = attn.to_out[0](hidden_states)
                 return attn.to_out[1](hidden_states)
         return super().__call__(attn, hidden_states, rotary_emb, attention_mask)
+
+
+class _FusedMiniMaxH3TransformerBlock(MiniMaxH3TransformerBlock):
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        temb: torch.Tensor,
+        adaln_indices: torch.Tensor,
+        rotary_emb: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        modulation = tuple(value.to(hidden_states.dtype) for value in self.adaln_proj(temb))
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = modulation
+
+        residual = hidden_states
+        norm_hidden_states = indexed_scale_shift_(self.norm1(hidden_states), shift_msa, scale_msa, adaln_indices)
+        attn_output = self.attn(norm_hidden_states, rotary_emb, attention_mask)
+        hidden_states = indexed_gate_add_(residual, gate_msa, attn_output, adaln_indices)
+
+        residual = hidden_states
+        norm_hidden_states = indexed_scale_shift_(self.norm2(hidden_states), shift_mlp, scale_mlp, adaln_indices)
+        ff_output = self.ff(norm_hidden_states)
+        return indexed_gate_add_(residual, gate_mlp, ff_output, adaln_indices)
+
+
+class _FusedSwiGLU(SwiGLU):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return fused_swiglu_proj(self.proj(hidden_states))
+
+
+class _SelectiveRMSNorm(torch.nn.RMSNorm):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return fused_rms_norm(x, self.weight, self.eps)
+
+
+def enable_minimax_h3_fusion(transformer: torch.nn.Module) -> None:
+    """仅对调用方指定的 H3 实例启用融合，不改变任何全局模块或其他模型。"""
+    for module in transformer.modules():
+        if type(module) is torch.nn.RMSNorm:
+            module.__class__ = _SelectiveRMSNorm
+
+    blocks = list(transformer.transformer_blocks)
+    for block in blocks:
+        if isinstance(block, MiniMaxH3TransformerBlock):
+            block.__class__ = _FusedMiniMaxH3TransformerBlock
+        if isinstance(block.attn, MiniMaxH3Attention) and isinstance(
+            block.attn.processor, xFuserMiniMaxH3AttnProcessor
+        ):
+            block.attn.processor.use_triton_fusion = True
+
+    blocks.extend(transformer.token_refiner.refiner_blocks)
+    for block in blocks:
+        activation = block.ff.net[0]
+        if type(activation) is SwiGLU:
+            activation.__class__ = _FusedSwiGLU
+
+    if TRITON_AVAILABLE:
+        logger.info("MiniMax-H3 Triton fusion enabled for the ComfyUI int8 Ref2VA path.")
 
 
 class xFuserMiniMaxH3Transformer3DWrapper(MiniMaxH3Transformer3DModel):

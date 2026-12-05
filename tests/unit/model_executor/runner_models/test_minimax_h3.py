@@ -721,6 +721,19 @@ def test_default_attention_backend_is_reusable_by_any_model(monkeypatch):
         model._apply_default_attention_backend(xFuserArgs(model="MiniMax-H3", task="t2va"))
 
 
+def test_minimax_h3_accepts_sage_attention(monkeypatch):
+    from xfuser import xFuserArgs
+    from xfuser.model_executor.models.runner_models.minimax_h3 import xFuserMiniMaxH3Model
+
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    config = xFuserArgs(model="MiniMax-H3", task="t2va", attention_backend="SAGE")
+
+    xFuserMiniMaxH3Model(config)
+
+    assert config.attention_backend == "SAGE"
+
+
 def test_fasth3_rejects_unsupported_attention_backend():
     from xfuser import xFuserArgs
     from xfuser.model_executor.models.runner_models.minimax_h3 import (
@@ -2190,6 +2203,56 @@ def test_minimax_h3_ref2va_uses_typed_image_references(monkeypatch):
     assert isinstance(captured["references"][0], MiniMaxH3ImageReference)
     assert captured["references"][0].image is image
     assert captured["output_type"] == "pt"
+
+
+@pytest.mark.parametrize(
+    ("source_size", "target_size"),
+    [
+        ((1024, 1024), (672, 672)),
+        ((320, 320), (672, 672)),
+        ((1600, 800), (672, 672)),
+    ],
+)
+def test_minimax_h3_ref2va_match_reference_size_uses_generation_area(monkeypatch, source_size, target_size):
+    from xfuser.model_executor.models.runner_models import minimax_h3
+    from xfuser.model_executor.models.runner_models.minimax_h3 import xFuserMiniMaxH3Ref2VAModel
+
+    generator = torch.Generator
+    monkeypatch.setattr(minimax_h3.torch, "Generator", lambda device=None: generator())
+    observed = []
+
+    class FakePipe:
+        def __init__(self):
+            self.config = SimpleNamespace(reference_image_short_edge=2048)
+
+        def __call__(self, **kwargs):
+            observed.append(self.config.reference_image_short_edge)
+            return {
+                "videos": torch.zeros((1, 1, 3, 1, 1), dtype=torch.float32),
+                "audio": torch.zeros(1, 2, 1),
+                "sampling_rate": 32_000,
+            }
+
+    model = object.__new__(xFuserMiniMaxH3Ref2VAModel)
+    model.pipe = FakePipe()
+    source_width, source_height = source_size
+    target_width, target_height = target_size
+    model._run_pipe(
+        {
+            "prompt": "Animate this reference.",
+            "input_images": [Image.new("RGB", source_size)],
+            "height": target_height,
+            "width": target_width,
+            "num_frames": 5,
+            "num_inference_steps": 1,
+            "seed": 0,
+            "ref_image_size": "match",
+        }
+    )
+
+    scale = min(1.0, ((target_width * target_height) / (source_width * source_height)) ** 0.5)
+    assert observed == [pytest.approx(min(source_width, source_height) * scale)]
+    assert model.pipe.config.reference_image_short_edge == 2048
 
 
 def test_minimax_h3_decoded_videos_convert_to_uint8_frames_on_device():
