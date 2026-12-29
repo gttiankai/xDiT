@@ -130,6 +130,12 @@ def _probe_diffusers_config(kind: str) -> tuple[bool, str | None]:
 
 
 def _gcn_arch_name() -> str | None:
+    # Lazy import keeps this module torch-free at import time.
+    from xfuser.envs import _is_npu
+
+    if _is_npu():
+        # NPU has no gcnArchName (None): report "no arch" so arch probes fall back.
+        return None
     try:
         torch = import_module("torch")
         device = torch.cuda.current_device()
@@ -569,6 +575,9 @@ class FormatBackendAdapter:
     serialization = "torchao_version_dependent"
     min_layer_size = 0
     supports_precision_overrides = False
+    # As Fp8BackendAdapter.keeps_bf16_off_host: every format backend keeps the one-rank limit of the
+    # eager per-block fill.
+    keeps_bf16_off_host = False
 
     def __init__(
         self,
@@ -711,6 +720,8 @@ class AiterMxfp6BackendAdapter(FormatBackendAdapter):
     parameter_semantics = "packed_weight_parameter"
     auxiliary_state_semantics = "persistent_scale_buffer"
     serialization = "packed_state_supported_not_portable"
+    # Fuse Wan's self-attention Q/K/V projections for the pre-attention monokernel.
+    fuse_qkv = False
 
     def convert_module(
         self,
@@ -731,6 +742,7 @@ class AiterMxfp6BackendAdapter(FormatBackendAdapter):
             device=device,
             offload_to_cpu=offload_to_cpu,
             filter_fn=filter_fn,
+            fuse_qkv=self.fuse_qkv,
         )
 
 
@@ -784,6 +796,8 @@ class AiterInt8BackendAdapter(FormatBackendAdapter):
     parameter_semantics = "packed_weight_parameter"
     auxiliary_state_semantics = "replicated_scale_buffer"
     serialization = "runtime_conversion_only"
+    # Fuse Wan's self-attention Q/K/V projections for the pre-attention monokernel.
+    fuse_qkv = False
 
     def convert_module(
         self,
@@ -801,6 +815,7 @@ class AiterInt8BackendAdapter(FormatBackendAdapter):
             module,
             device=device,
             filter_fn=filter_fn,
+            fuse_qkv=self.fuse_qkv,
         )
 
 
@@ -1186,8 +1201,13 @@ def plan_eager_blockwise_fallback(
     world_size: int,
     standard_loader: bool,
     offload_requested: bool,
+    keeps_bf16_off_host: bool = False,
 ) -> EagerBlockwisePlan:
-    """Decide whether an eager post-load fallback can use local block filling."""
+    """Decide whether an eager post-load fallback can use local block filling.
+
+    keeps_bf16_off_host: the adapter's Fp8BackendAdapter.keeps_bf16_off_host, which lifts the one-rank
+    limit; every rank then fills its own transformer.
+    """
 
     if getattr(prepared.descriptor, "requested_format", None) in {
         "a6w4",
@@ -1196,7 +1216,7 @@ def plan_eager_blockwise_fallback(
         return EagerBlockwisePlan(False, "A6W4 requires ordinary eager post-load conversion")
     if prepared.descriptor.materialization_mode != "post_load":
         return EagerBlockwisePlan(False, "native loading already owns materialization")
-    if world_size != 1:
+    if world_size != 1 and not keeps_bf16_off_host:
         return EagerBlockwisePlan(False, "local blockwise loading requires one rank")
     if not standard_loader:
         return EagerBlockwisePlan(False, "loader does not expose the standard checkpoint seam")

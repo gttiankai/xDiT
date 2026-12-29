@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from xfuser.model_executor.models.runner_models.loading import (
     placement,
@@ -22,6 +23,17 @@ from xfuser.model_executor.models.runner_models.loading.fp8_backends import (
     Fp8BackendCapabilities,
     select_blockwise_fp8_backend,
 )
+
+
+@pytest.fixture(autouse=True)
+def _cuda_device(monkeypatch):
+    """Pin the effective device to CUDA for tests that assert literal device
+    strings: on a CPU-only CI host get_device() would otherwise resolve every
+    rank to "cpu", and the rank-local placement assertion would reduce to
+    "cpu" == "cpu" (R2: the regression the test exists for would go silent)."""
+    import xfuser.envs as envs
+
+    monkeypatch.setattr(envs, "_is_cuda", lambda: True)
 
 
 def backends(model):
@@ -82,6 +94,7 @@ def runtime(model):
             format=getattr(model, "format_backend", None),
             blockwise_fp8=getattr(model, "blockwise_fp8_backend", None),
             format_targets_for=lambda name: plan.targets_for(name, "fp4"),
+            fp8_adapter_for=lambda module_path: getattr(model, "fp8_backend", None),
         ),
         fill_eager_transformers=lambda: None,
         replicated_broadcast_load=getattr(model, "_replicated_broadcast_load", lambda: False),
@@ -156,7 +169,7 @@ def test_wan_fp8_only_second_transformer_uses_blockwise_backend(monkeypatch):
     block = object()
     quantize(block, 0)
 
-    assert adapter.calls == [(block, "cuda:3")]
+    assert adapter.calls == [(block, torch.device("cuda", 3))]
     assert model.format_backend.calls == []
 
 
@@ -262,7 +275,7 @@ def test_fp4_target_keeps_precision_overrides_in_fp4_owner(monkeypatch):
                 "fp8_layers": ("attn.proj",),
                 "fp8_suffix_layers": (".net.0.proj",),
                 "hybrid": False,
-                "device": "cuda:1",
+                "device": torch.device("cuda", 1),
             },
         )
     ]
@@ -341,7 +354,7 @@ def test_blockwise_fp4_and_int8_route_through_format_adapter(
     block = object()
     quantize(block, 2)
 
-    expected = {"device": "cuda:2"}
+    expected = {"device": torch.device("cuda", 2)}
     if format_name == "fp4":
         expected.update(
             fp8_layers=("attn",),
@@ -381,7 +394,7 @@ def test_blockwise_exact_component_target_routes_wrapped_blocks():
     call_block, call_kwargs = adapter.calls[0]
     filter_fn = call_kwargs.pop("filter_fn")
     assert filter_fn(object(), "anything")
-    assert [(call_block, call_kwargs)] == [(block, {"device": "cuda:1"})]
+    assert [(call_block, call_kwargs)] == [(block, {"device": torch.device("cuda", 1)})]
 
 
 def _targeted_block_model(*, format_adapter, fp4=(), int8=(), fp8=()):
@@ -605,7 +618,7 @@ def test_eager_narrow_fp4_target_converts_broad_fp8_remainder(
     module, kwargs = fp8_calls[0]
     filter_fn = kwargs.pop("filter_fn")
     assert module is broad_module
-    assert kwargs == {"device": "cuda:1"}
+    assert kwargs == {"device": torch.device("cuda", 1)}
     assert not filter_fn(object(), "0.attn.proj")
     assert filter_fn(object(), "0.mlp.proj")
     assert filter_fn(object(), "1.attn.proj")
@@ -622,19 +635,23 @@ def test_eager_fp4_with_fp8_only_target_preflights_component_backend():
 
 
 @pytest.mark.parametrize(
-    ("uses_blockwise", "expected"),
+    ("uses_blockwise", "fp8_text_encoder", "expected"),
     [
-        (False, ["fp8", "format"]),
-        (True, ["fp8", "format", "blockwise_fp8"]),
+        (False, False, ["fp8", "format"]),
+        (True, False, ["fp8", "format", "blockwise_fp8"]),
+        # Text encoders can take another FP8 backend than the transformer, also checked before allocation.
+        (False, True, ["fp8", "format", "text_encoder_fp8"]),
     ],
 )
-def test_quantization_backends_preflight_resolves_required_adapters(monkeypatch, uses_blockwise, expected):
+def test_quantization_backends_preflight_resolves_required_adapters(
+    monkeypatch, uses_blockwise, fp8_text_encoder, expected
+):
     from xfuser.model_executor.models.runner_models.loading.backend_selection import (
         QuantizationBackends,
     )
 
     observed = []
-    for name in ("fp8", "format", "blockwise_fp8"):
+    for name in ("fp8", "format", "blockwise_fp8", "text_encoder_fp8"):
         monkeypatch.setattr(
             QuantizationBackends,
             name,
@@ -642,6 +659,10 @@ def test_quantization_backends_preflight_resolves_required_adapters(monkeypatch,
         )
     selected = object.__new__(QuantizationBackends)
     selected.uses_blockwise_fp8 = lambda: uses_blockwise
+    selected.model = SimpleNamespace(
+        config=SimpleNamespace(use_fp8_text_encoder=fp8_text_encoder),
+        settings=SimpleNamespace(fp8_text_encoder_module_list=["text_encoder.encoder.block"]),
+    )
 
     selected.preflight()
 
@@ -691,6 +712,158 @@ def test_fsdp_sharded_fp8_only_torchao_target_needs_patches():
     adapter = SimpleNamespace(backend=QuantizationBackend.TORCHAO)
 
     assert backends(model).places_torchao_tensor_subclass_under_fsdp2(adapter)
+
+
+@pytest.mark.parametrize(
+    ("prefers", "fully_shard_degree", "expected"),
+    [(True, 1, True), (True, 2, False), (False, 1, False)],
+)
+def test_fp8_row_scales_where_preferred_and_not_under_fsdp2(monkeypatch, prefers, fully_shard_degree, expected):
+    from xfuser.core.utils import runner_utils
+
+    monkeypatch.setattr(runner_utils, "prefers_fp8_row_scales", lambda: prefers)
+    model = _fsdp_patch_model(
+        strategy={"transformer_2": {"wrap_attrs": ["blocks"]}},
+        fully_shard_degree=fully_shard_degree,
+    )
+
+    assert backends(model)._fp8_row_scales() is expected
+
+
+@pytest.mark.parametrize(
+    ("reason", "fully_shard_degree", "attention_a2a_output", "compile", "cudagraphs", "expected"),
+    [
+        (None, 1, "none", True, True, True),
+        (None, 2, "none", True, True, False),
+        (None, 1, "mori", True, True, False),
+        # Compiled without CUDA graphs, TorchAO; eager, per-token.
+        (None, 1, "none", True, False, False),
+        (None, 1, "none", False, False, True),
+        ("AITER is not available", 1, "none", True, True, False),
+    ],
+)
+def test_aiter_fp8_per_token_where_available_outside_fsdp2_and_the_output_hop(
+    monkeypatch, reason, fully_shard_degree, attention_a2a_output, compile, cudagraphs, expected
+):
+    from xfuser.core.utils import runner_utils
+
+    monkeypatch.setattr(runner_utils, "aiter_fp8_per_token_reason", lambda: reason)
+    model = _fsdp_patch_model(
+        strategy={"transformer_2": {"wrap_attrs": ["blocks"]}},
+        fully_shard_degree=fully_shard_degree,
+    )
+    model.config.attention_a2a_output = attention_a2a_output
+    model.config.use_torch_compile = compile
+    model._transformer_records_cudagraphs = lambda: cudagraphs
+
+    assert backends(model).aiter_fp8_per_token() is expected
+
+
+def _fp8_run(monkeypatch, backend, text_encoder_backend="auto", **capabilities):
+    """A pure-FP8 model whose contract names `backend`, with the capability probe fixed."""
+    from xfuser.core.utils import runner_utils
+    from xfuser.model_executor.models.runner_models.loading.contracts import LoadContract
+
+    monkeypatch.setattr(fp8_backends, "probe_fp8_backend_capabilities", lambda: Fp8BackendCapabilities(**capabilities))
+    monkeypatch.setattr(runner_utils, "prefers_fp8_row_scales", lambda: False)
+    return SimpleNamespace(
+        config=SimpleNamespace(fully_shard_degree=1, fp8_text_encoder_backend=text_encoder_backend),
+        settings=SimpleNamespace(fp8_text_encoder_module_list=["text_encoder.encoder.block"]),
+        load_contract=LoadContract(QuantizationFormat.FP8, backend, MaterializationMode.EAGER),
+    )
+
+
+@pytest.mark.parametrize(
+    ("backend", "text_encoder_backend", "capabilities", "transformer_adapter", "text_encoder_adapter"),
+    [
+        (
+            QuantizationBackend.AITER,
+            "auto",
+            {"aiter_per_token": True, "torchao_fp8": True},
+            fp8_backends.AiterPerTokenFp8BackendAdapter,
+            fp8_backends.TorchaoFp8BackendAdapter,
+        ),
+        # --gemm_config's fp8_text_encoder_backend: per_token keeps the transformer's per-token GEMM.
+        (
+            QuantizationBackend.AITER,
+            "per_token",
+            {"aiter_per_token": True, "torchao_fp8": True},
+            fp8_backends.AiterPerTokenFp8BackendAdapter,
+            fp8_backends.AiterPerTokenFp8BackendAdapter,
+        ),
+        (
+            QuantizationBackend.TORCHAO,
+            "auto",
+            {"aiter_per_token": True, "torchao_fp8": True},
+            fp8_backends.TorchaoFp8BackendAdapter,
+            fp8_backends.TorchaoFp8BackendAdapter,
+        ),
+        # Where the transformer runs TorchAO, per_token changes nothing.
+        (
+            QuantizationBackend.TORCHAO,
+            "per_token",
+            {"aiter_per_token": True, "torchao_fp8": True},
+            fp8_backends.TorchaoFp8BackendAdapter,
+            fp8_backends.TorchaoFp8BackendAdapter,
+        ),
+        (
+            QuantizationBackend.AITER,
+            "auto",
+            {"aiter_block_scale": True, "torchao_fp8": True},
+            fp8_backends.AiterFp8BackendAdapter,
+            fp8_backends.AiterFp8BackendAdapter,
+        ),
+    ],
+)
+def test_text_encoder_fp8_is_torchao_where_the_transformer_runs_per_token(
+    monkeypatch, backend, text_encoder_backend, capabilities, transformer_adapter, text_encoder_adapter
+):
+    selected = backends(_fp8_run(monkeypatch, backend, text_encoder_backend, **capabilities))
+
+    assert type(selected.fp8_adapter_for("transformer.blocks")) is transformer_adapter
+    assert type(selected.fp8_adapter_for("text_encoder.encoder.block")) is text_encoder_adapter
+
+
+def test_per_token_run_converts_its_text_encoder_with_torchao_after_the_device_move(monkeypatch):
+    """Per-token converts before the device move, TorchAO after it: each walk takes its own targets."""
+    events = []
+    for adapter_cls in (fp8_backends.AiterPerTokenFp8BackendAdapter, fp8_backends.TorchaoFp8BackendAdapter):
+        monkeypatch.setattr(
+            adapter_cls,
+            "convert_module",
+            lambda self, module, **kwargs: events.append((type(self).__name__, module)) or 1,
+        )
+    pipe = SimpleNamespace(
+        transformer=SimpleNamespace(blocks="transformer blocks"),
+        text_encoder=SimpleNamespace(encoder=SimpleNamespace(block="text encoder blocks")),
+        components={},
+    )
+    pipe.to = lambda device: events.append(("moved", device)) or pipe
+    model = _fp8_run(monkeypatch, QuantizationBackend.AITER, aiter_per_token=True, torchao_fp8=True)
+    model.config = SimpleNamespace(
+        fully_shard_degree=1,
+        enable_model_cpu_offload=False,
+        enable_sequential_cpu_offload=False,
+        enable_group_cpu_offload=False,
+        use_fp4_gemms=False,
+        use_fp8_gemms=True,
+        use_int8_gemms=False,
+    )
+    model.settings.fp8_gemm_include_suffixes = None
+    model.fp8 = SimpleNamespace(module_list=lambda: ["transformer.blocks", "text_encoder.encoder.block"])
+    model.pipe = pipe
+    model.quantization_ledger = QuantizationLedger(fp8_descriptor_components={"transformer", "text_encoder"})
+    monkeypatch.setattr(placement, "get_world_group", lambda: SimpleNamespace(local_rank=0))
+    loader = runtime(model)
+    loader.backends = backends(model)
+
+    placement.place_pipeline_components(loader)
+
+    assert events == [
+        ("AiterPerTokenFp8BackendAdapter", "transformer blocks"),
+        ("moved", torch.device("cuda", 0)),
+        ("TorchaoFp8BackendAdapter", "text encoder blocks"),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -812,7 +985,7 @@ def test_backend_preflight_uses_component_target_requirement(monkeypatch):
         lambda: Fp8BackendCapabilities(),
     )
 
-    def select_backend(contract, *, capabilities):
+    def select_backend(contract, *, capabilities, row_scales):
         return adapter
 
     monkeypatch.setattr(
@@ -998,7 +1171,7 @@ def test_eager_fp4_routes_fp8_only_module_by_hardware(
 
     assert adapter.backend is expected_fp8_backend, platform
     assert [call[0] for call in fp4_calls] == [fp4_module]
-    assert fp8_calls == [(fp8_module, {"device": "cuda:2"})]
+    assert fp8_calls == [(fp8_module, {"device": torch.device("cuda", 2)})]
 
 
 def test_streamed_fp8_target_does_not_skip_disjoint_target_in_component(
@@ -1019,6 +1192,7 @@ def test_streamed_fp8_target_does_not_skip_disjoint_target_in_component(
             encoder=post_load_module,
         )
     )
+    pipe.components = {}
     pipe.to = lambda _device: pipe
     model = SimpleNamespace(
         config=SimpleNamespace(
@@ -1059,4 +1233,4 @@ def test_streamed_fp8_target_does_not_skip_disjoint_target_in_component(
 
     placement.place_pipeline_components(runtime(model))
 
-    assert fp8_calls == [(post_load_module, {"device": "cuda:0"})]
+    assert fp8_calls == [(post_load_module, {"device": torch.device("cuda", 0)})]

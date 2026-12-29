@@ -27,7 +27,7 @@ from xfuser.core.distributed import (
     get_sequence_parallel_world_size,
     get_ulysses_parallel_world_size,
 )
-from xfuser.model_executor.layers.fused_qk_rope_flydsl import _HAS_FLYDSL, flydsl_fused_qk_norm_rope
+from xfuser.model_executor.layers.fused_qk_rope_flydsl import has_flydsl, flydsl_fused_qk_norm_rope
 from xfuser.model_executor.layers.plain_linear import plain_linear
 from xfuser.model_executor.layers.usp import (
     _combined_qkv_all_to_all,
@@ -73,7 +73,7 @@ def _qk_norm_rope(attn, query, key, rotary_emb, key_out=None):
 
     With ``key_out`` the key is written there and returned in its place.
     """
-    if _HAS_FLYDSL:
+    if has_flydsl():
         return flydsl_fused_qk_norm_rope(query, key, attn.norm_q, attn.norm_k, rotary_emb, key_out=key_out)
     cos, sin = rotary_emb
     freqs = torch.complex(cos[:, 0::2], sin[:, 0::2])
@@ -192,15 +192,6 @@ def _segmented_prefill(query, key, value, segments, key_valid):
     return torch.cat(outputs, dim=1)
 
 
-def flex_attention_available() -> bool:
-    """Whether ``torch.nn.attention.flex_attention`` imports (torch >= 2.5)."""
-    try:
-        import torch.nn.attention.flex_attention  # noqa: F401
-    except ImportError:
-        return False
-    return True
-
-
 class _xFuserQwenImage21AttnMixin:
     """Qwen-Image 2.1 attention with Ulysses sequence parallelism and xDiT-backend decode.
 
@@ -216,7 +207,7 @@ class _xFuserQwenImage21AttnMixin:
     * Eager processor (not a ``QwenImage21FlexAttnProcessor``): step 0 arrives with ``segments`` and no
       ``BlockMask``. ``_segmented_prefill`` runs each prefix segment on diffusers' ``dispatch_attention_fn``,
       which is SDPA.
-    * Flex processor, installed only when ``flex_attention_available()`` and the model is compiled: step 0
+    * Flex processor, installed only when the model is compiled: step 0
       arrives with a ``_PrefixBlockMask``. ``_flex_prefill`` runs the prefix rows on
       ``dispatch_attention_fn(..., backend="flex")``.
     * The target rows attend to every key, so both prefills run them like a decode step: no mask, so the call

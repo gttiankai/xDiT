@@ -11,10 +11,13 @@ import json
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 
 pytestmark = pytest.mark.slow
+
+UNIT_CONFTEST = Path(__file__).resolve().parents[2] / "unit" / "conftest.py"
 
 RUNTIME_MODULES = ("torch", "xfuser.envs", "xfuser.model_executor", "xfuser.core.distributed", "diffusers", "aiter")
 
@@ -44,6 +47,19 @@ def test_launcher_loads_without_the_runtime():
     _, report = _run(
         """
         import xfuser.cli
+        report()
+        """
+    )
+
+    assert report["runtime_modules"] == []
+
+
+def test_unit_conftest_loads_without_the_runtime():
+    # pytest loads this conftest for every unit test. The runtime can initialize the GPU.
+    _, report = _run(
+        f"""
+        import runpy
+        runpy.run_path({str(UNIT_CONFTEST)!r})
         report()
         """
     )
@@ -102,3 +118,44 @@ def test_runner_exits_on_arguments_before_it_loads_the_runtime(argv, exit_code, 
     # The runner module itself can import torch, but nothing else of the runtime.
     assert set(report["runtime_modules"]) <= {"torch"}
     assert message in result.stdout + result.stderr
+
+
+def test_fast_attention_core_loads_without_model_executor():
+    _, report = _run(
+        """
+        from xfuser.core.fast_attention import FastAttnMethod, get_fast_attn_enable, xFuserFastAttention
+        from xfuser.core.fast_attention.utils import load_config_file, save_config_file
+        report()
+        """
+    )
+
+    assert "xfuser.model_executor" not in report["runtime_modules"]
+
+
+def test_runner_import_does_not_populate_distributed_environment():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            textwrap.dedent(
+                """
+                import json, os
+                keys = ("RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT")
+                for key in keys:
+                    os.environ.pop(key, None)
+                import xfuser.runner
+                print(json.dumps({key: os.environ.get(key) for key in keys}))
+                """
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.splitlines()[-1]) == {
+        "RANK": None,
+        "WORLD_SIZE": None,
+        "MASTER_ADDR": None,
+        "MASTER_PORT": None,
+    }

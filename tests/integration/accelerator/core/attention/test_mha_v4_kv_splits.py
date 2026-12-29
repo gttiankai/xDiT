@@ -19,7 +19,7 @@ pytestmark = pytest.mark.rocm
 # Flux at Ulysses 8: 3 heads leave MI355X mostly idle, so "auto" splits.
 FEW_HEADS = (1, 3, 4352, 128)
 SPLIT_CAPABLE = ("AITER_BF16", "AITER_BF16FP8", "AITER_I8FP8", "AITER_FP8")
-MX = ("AITER_MXFP8", "AITER_F8F6", "AITER_MXFP6", "AITER_MXFP4")
+MX = ("AITER_MXFP8", "AITER_F8F6", "AITER_F6F8", "AITER_MXFP6", "AITER_MXFP4")
 
 
 @pytest.fixture
@@ -167,7 +167,12 @@ def test_split_calls_attend_as_the_unsplit_call(backend, splits, kv_splits):
     kv_splits(1)
     unsplit, _ = spec.run(query, key, value, AttnCall())
     kv_splits(splits)
-    split, _ = spec.run(query, key, value, AttnCall())
+    try:
+        split, _ = spec.run(query, key, value, AttnCall())
+    except NotImplementedError as error:
+        # A split merges by the LSE, which AITER refuses where it has not validated it,
+        # for example on gfx942. "auto" then runs unsplit, but an explicit count raises.
+        pytest.skip(f"{backend} at kv_splits={splits}: {error}")
 
     unsplit_error = _error(unsplit, reference)
     assert _error(split, reference) <= 1.25 * unsplit_error + 1e-3, (

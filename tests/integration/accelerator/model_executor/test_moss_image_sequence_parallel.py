@@ -78,6 +78,10 @@ def _worker(rank, world_size, init_method, ulysses, cfg, backend, compiled, outp
         if rank == 0:
             torch.save({name: tensor.float().cpu() for name, tensor in outputs.items()}, output_path)
     finally:
+        # The CUDA graphs of reduce-overhead contain RCCL kernels that they captured, and RCCL
+        # finalizes a communicator only after these graphs are freed. Free them first, as
+        # xFuserModelRunner.cleanup() does; otherwise destroy_process_group() waits forever.
+        torch.compiler.reset()
         destroy_model_parallel()
         destroy_distributed_environment()
 
@@ -88,21 +92,30 @@ def _run(directory, ulysses, cfg, backend, compiled):
         _worker,
         directory,
         world_size=ulysses * cfg,
-        # reduce-overhead compiles the single and pair graphs on every rank, which alone takes ~15 min.
-        timeout=1800,
         args=(ulysses, cfg, backend, compiled, str(output_path)),
     )
     return torch.load(output_path)
 
 
+@pytest.fixture(scope="module")
+def one_gpu_output(tmp_path_factory):
+    """The eager one-GPU output for a backend, run once per module."""
+    outputs = {}
+
+    def get(backend):
+        if backend not in outputs:
+            outputs[backend] = _run(tmp_path_factory.mktemp("one-gpu"), 1, 1, backend, False)
+        return outputs[backend]
+
+    return get
+
+
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "reduce-overhead"])
 @pytest.mark.parametrize("ulysses, cfg", [(4, 1), (4, 2)], ids=["u4", "u4-cfg2"])
 @pytest.mark.parametrize("backend", ["AITER", "SDPA_EFFICIENT"] if torch.version.hip else ["SDPA_EFFICIENT"])
-def test_sequence_parallel_matches_one_gpu(tmp_path, backend, ulysses, cfg, compiled):
-    (tmp_path / "ref").mkdir()
-    (tmp_path / "sp").mkdir()
-    reference = _run(tmp_path / "ref", 1, 1, backend, False)
-    parallel = _run(tmp_path / "sp", ulysses, cfg, backend, compiled)
+def test_sequence_parallel_matches_one_gpu(tmp_path, one_gpu_output, backend, ulysses, cfg, compiled):
+    reference = one_gpu_output(backend)
+    parallel = _run(tmp_path, ulysses, cfg, backend, compiled)
     for name, expected in reference.items():
         error = (parallel[name] - expected).norm() / expected.norm()
         assert error < TOLERANCE, f"{name}: relative L2 error {error:.2e}"

@@ -55,7 +55,7 @@ def transformer(monkeypatch):
     monkeypatch.setattr(flux, "get_sp_group", lambda: SimpleNamespace(all_gather=lambda sample, dim: sample))
     monkeypatch.setattr(flux, "get_cfg_group", lambda: SimpleNamespace(all_gather=lambda sample, dim: sample))
     monkeypatch.setattr(flux, "USP", _local_usp)
-    monkeypatch.setattr(flux, "_HAS_FLYDSL", False)
+    monkeypatch.setattr(flux, "has_flydsl", lambda: False)
     torch.manual_seed(0)
     return flux.xFuserFlux1Transformer2DWrapper(
         in_channels=8,
@@ -273,3 +273,16 @@ def test_the_post_load_step_fuses_once_the_weights_are_placed(monkeypatch, trans
 
     assert placed == [False]
     assert [layer.fused_projections for layer in _attention_layers(transformer)] == [fused] * 4
+
+
+def test_a_compiled_component_with_nothing_to_fuse_is_skipped():
+    """Z-Image compiles its text encoder too, which has no projections of one input to fuse."""
+    calls = []
+    transformer = SimpleNamespace(fuse_projections_for_inference=lambda: calls.append("transformer") or {"qk": 2})
+    runner = _runner(xFuserFluxModel, transformer)
+    runner.pipe.text_encoder = SimpleNamespace()
+    runner._get_compiled_pipe_components = lambda: ["transformer", "text_encoder"]
+
+    runner._fuse_projections()
+
+    assert calls == ["transformer"]

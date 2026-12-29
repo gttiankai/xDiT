@@ -8,7 +8,7 @@ from diffusers.pipelines.pipeline_utils import DiffusionPipeline
 
 from xfuser.core.utils.runner_utils import log
 from xfuser.core.utils.video_utils import encode_video_with_audio
-from xfuser.envs import PACKAGES_CHECKER, get_device_name
+from xfuser.envs import PACKAGES_CHECKER, _is_npu, get_device_name
 from xfuser.model_executor.models.runner_models.base_model import (
     DefaultInputValues,
     DiffusionOutput,
@@ -636,6 +636,12 @@ class _xFuserLTX25VideoModelBase(xFuserModel):
         if self._DISTILLED:
             # Distilled model: no guidance, fixed 8-step sigma schedule.
             shared["guidance_scale"] = 1.0
+            # Both stages run the same prompt without guidance: encode it once.
+            prompt_embeds, prompt_attention_mask, _, _ = self.pipe.encode_prompt(
+                shared.pop("prompt"), do_classifier_free_guidance=False, device=self.pipe._execution_device
+            )
+            embeds = {"prompt_embeds": prompt_embeds, "prompt_attention_mask": prompt_attention_mask}
+            shared.update(embeds)
             video_latent, audio_latent = self.pipe(
                 height=input_args["height"] // 2,
                 width=input_args["width"] // 2,
@@ -650,7 +656,7 @@ class _xFuserLTX25VideoModelBase(xFuserModel):
 
             # Stage-2: guidance disabled.
             stage2_shared = {
-                "prompt": input_args["prompt"],
+                **embeds,
                 "frame_rate": self.settings.fps,
                 "guidance_scale": 1.0,
                 "stg_scale": 0.0,
@@ -693,13 +699,15 @@ class _xFuserLTX25VideoModelBase(xFuserModel):
             )
 
         # Diffusion decode (replaces convolutional VAE decode)
-        video_np = self.decode_pipe(
+        video = self.decode_pipe(
             video_latents,
             generator=generator,
-            output_type="np",
+            output_type="pt",
             denormalize=False,
             return_dict=False,
-        )[0]  # (B, T, H, W, C) float32 in [0, 1]
+        )[0]  # (B, T, C, H, W) in [0, 1]
+        # diffusers' "np" output permutes and widens to float32 on the CPU, which took 2 s for 121 frames at 1024x1536.
+        video_np = video.permute(0, 1, 3, 4, 2).float().contiguous().cpu().numpy()  # (B, T, H, W, C) float32
 
         # Audio: pipeline returned raw audio latents when output_type="latent".
         # Decode via audio_vae -> mel -> vocoder -> waveform.
@@ -727,7 +735,7 @@ class _xFuserLTX25VideoModelBase(xFuserModel):
             # (×8 for distilled stage-1, ×3 for stage-2, ×3× for full model
             # with guidance), so the hook must fire per-invocation.
             # Mirrors diffusers_adapters/flux2.py
-            if hasattr(torch.compiler, "cudagraph_mark_step_begin"):
+            if not _is_npu() and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
 
                 def _mark_cudagraph_step(module, args, kwargs):
                     torch.compiler.cudagraph_mark_step_begin()

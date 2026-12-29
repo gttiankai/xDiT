@@ -14,9 +14,10 @@ from xfuser.config.attention_a2a import (
     ATTENTION_A2A_OUTPUT_HOPS,
     ATTENTION_A2A_PROFILES,
     AttentionA2AConfig,
+    sol_input_recipe,
 )
 from xfuser.config.defaults import DEFAULT_FP8_COMMS_SAFETY_FACTOR
-from xfuser.config.ulysses_a2a import UlyssesA2AConfig
+from xfuser.config.ulysses_a2a import KERNEL_ISSUE_SETTINGS, UlyssesA2AConfig, kernel_issue_setting
 from xfuser.config.gemm import (
     GemmQuantizationSpec,
     load_gemm_config,
@@ -29,7 +30,14 @@ from xfuser.config.gemm import (
 if TYPE_CHECKING:
     import torch
 
-    from xfuser.config.config import EngineConfig, InputConfig
+    from xfuser.config.config import (
+        EngineConfig,
+        FastAttnConfig,
+        InputConfig,
+        ModelConfig,
+        ParallelConfig,
+        RuntimeConfig,
+    )
 
 logger = init_logger(__name__)
 
@@ -182,7 +190,7 @@ def _add_gemm_profile_args(parser) -> None:
         "--gemm_config",
         type=nullable_str,
         default=None,
-        help="Optional YAML file with advanced GEMM target or schedule settings.",
+        help="Optional YAML file with advanced GEMM target, schedule, or FP8 backend settings.",
     )
 
 
@@ -214,13 +222,49 @@ def _add_attention_a2a_args(parser) -> None:
         choices=ATTENTION_A2A_OUTPUT_HOPS,
         default="none",
         help=(
-            "Attention A2A output-hop transport. 'mori' quantizes the MHA output "
-            "to the activation format of the following output-projection GEMM "
-            "(TorchAO FP8, MXFP4, MXFP6, or A6W4) and performs the inverse "
-            "Ulysses all-to-all through MoRI. Requires an enabled "
-            "--attention_a2a profile and a --gemm_quantization profile built "
-            "from fp8, fp4, fp6, or a6w4."
+            "Attention A2A output-hop transport. 'mori' quantizes the attention "
+            "output to the activation format of the following output-projection "
+            "GEMM (TorchAO FP8, MXFP4, MXFP6, or A6W4) and performs the inverse "
+            "Ulysses all-to-all through MoRI. Requires a --gemm_quantization "
+            "profile built from fp8, fp4, fp6, or a6w4. It serves any attention "
+            "backend: with --attention_a2a none, or under --attention_a2a auto "
+            "for a backend without an input recipe such as Sol-Attn's MX rows, "
+            "the input takes the regular all-to-all and only the output hop runs."
         ),
+    )
+    parser.add_argument(
+        "--pre_attention_monokernel",
+        action="store_true",
+        help=(
+            "Run Wan2.2 T2V's self-attention input through AITER's pre-attention "
+            "monokernel: one kernel for the fused Q/K/V projection, the Q/K prep, the "
+            "quantization into the Attention A2A profile and the Ulysses all-to-all. "
+            "Implies --attention_a2a auto unless a profile is given. It needs "
+            "--gemm_quantization int8 or fp6 and a dense MHA v4 backend with an Attention "
+            "A2A input recipe; a configuration it cannot serve in every self-attention "
+            "is refused."
+        ),
+    )
+
+
+def _add_spd_args(parser) -> None:
+    parser.add_argument(
+        "--use_spd",
+        action="store_true",
+        help="Enable Spectral Progressive Diffusion on a supported checkpoint.",
+    )
+    parser.add_argument(
+        "--spd_scales",
+        type=float,
+        nargs="+",
+        default=xFuserArgs.spd_scales,
+        help="Increasing spatial scales ending at 1. The model adapter selects supported stage grids.",
+    )
+    parser.add_argument(
+        "--spd_tolerance",
+        type=float,
+        default=0.01,
+        help="Error tolerance for calibrated SPD schedules, in (0, 1). Default: 0.01.",
     )
 
 
@@ -241,9 +285,19 @@ class xFuserArgs:
     warmup_steps: int = 1
     # use_cuda_graph: bool = True
     use_parallel_vae: bool = False
+    # with use_parallel_vae: "distvae" (DistVAE adapters) or "sharded" (row-sharded decode of the Wan,
+    # Qwen-Image, Qwen-Image-2.1, HunyuanVideo-1.5, AutoencoderKL and FLUX.2 VAEs on fused channels-last kernels,
+    # xfuser/model_executor/layers/vae_sharded; falls back to DistVAE for other VAEs)
+    parallel_vae_impl: str = "distvae"
+    # halo rows of the sharded decode: "auto", "nccl", "sdma" or "sdma_kernel" (copies issued by a GPU kernel)
+    parallel_vae_halo: str = "auto"
     # use_profiler: bool = False
     use_torch_compile: bool = False
+    inductor_autotune_reductions: bool = False
     use_onediff: bool = False
+    use_spd: bool = False
+    spd_scales: Tuple[float, ...] = (0.75, 1.0)
+    spd_tolerance: float = 0.01
     # Parallel arguments
     # data parallel
     data_parallel_degree: int = 1
@@ -252,6 +306,8 @@ class xFuserArgs:
     shard_dit: Optional[bool] = False
     ulysses_degree: Optional[int] = 1
     ring_degree: Optional[int] = 1
+    attn2d_row_degree: int = 1
+    attn2d_col_degree: int = 1
     # tensor parallel
     tensor_parallel_degree: int = 1
     text_encoder_tp_degree: int = 1
@@ -321,16 +377,23 @@ class xFuserArgs:
     attention_a2a: str = "none"
     attention_a2a_hadamard: str = "auto"
     attention_a2a_output: str = "none"
+    pre_attention_monokernel: bool = False
     # Ulysses all-to-all transport (xfuser/model_executor/layers/usp_sdma.py). The head-group
     # count is None when not given (2 with --ulysses_a2a sdma), so an explicit one is checked.
+    # kernel_issue is auto, on or off; a bool, its type before auto, is on or off.
     ulysses_a2a: str = "default"
     ulysses_sdma_head_groups: Optional[int] = None
-    ulysses_sdma_group_streams: bool = False
     ulysses_sdma_overlap_qkv: bool = False
+    ulysses_sdma_kernel_issue: str = "auto"
     gemm_high_precision_targets: str = "model"
     gemm_high_precision_module_patterns: Optional[str] = None
     gemm_high_precision_prefix_patterns: Optional[str] = None
     gemm_high_precision_suffix_patterns: Optional[str] = None
+    # --gemm_config only: "torchao" keeps TorchAO FP8 where AITER FP8 is the default (RDNA 4, gfx950).
+    fp8_gemm_backend: str = "auto"
+    # --gemm_config only: "per_token" quantizes FP8 text encoders with AITER's per-token GEMM where the transformer
+    # runs it (gfx950); "auto" gives them TorchAO's FP8 there.
+    fp8_text_encoder_backend: str = "auto"
     # Model runner specific
     num_iterations: int = 1
     determinism_check: int = 0
@@ -346,6 +409,7 @@ class xFuserArgs:
     input_images: Optional[List[str]] = None
     resize_input_images: bool = False
     ref_image_size: str = "max"
+    prompt_upsampling: bool = False
     task: Optional[str] = None
     batch_size: Optional[int] = None
     dataset_path: Optional[str] = None
@@ -410,6 +474,15 @@ class xFuserArgs:
     audio_prompt: Optional[str] = None
 
     def __post_init__(self):
+        if not math.isfinite(self.spd_tolerance) or not 0 < self.spd_tolerance < 1:
+            raise ValueError("--spd_tolerance must be finite and in (0, 1)")
+        if not self.spd_scales or any(
+            isinstance(scale, bool) or not math.isfinite(scale) or not 0 < scale <= 1 for scale in self.spd_scales
+        ):
+            raise ValueError("--spd_scales must contain finite spatial scales in (0, 1]")
+        if self.spd_scales[-1] != 1 or any(left >= right for left, right in zip(self.spd_scales, self.spd_scales[1:])):
+            raise ValueError("--spd_scales must increase strictly and end at 1")
+        self.spd_scales = tuple(self.spd_scales)
         if isinstance(self.sparseattn_block_size, str):
             self.sparseattn_block_size = block_size(self.sparseattn_block_size)
         if isinstance(self.vae_dtype, str):
@@ -436,6 +509,7 @@ class xFuserArgs:
         if self.mha_v4_kv_splits is not None:
             self.mha_v4_kv_splits = _normalize_mha_v4_kv_splits(self.mha_v4_kv_splits)
         self._validate_ulysses_a2a()
+        self._validate_compile_flags()
         if self.warmup_steps < 0:
             raise ValueError("--warmup_steps must be greater than or equal to 0")
         if self.pipefusion_parallel_degree > 1 and self.warmup_steps < 1:
@@ -466,6 +540,9 @@ class xFuserArgs:
             )
         self._resolve_gemm_quantization()
         self._validate_attention_a2a_output()
+        self._npu_sparse_attention_value_domain()
+        self._npu_fast_attn_value_domain()
+        self._validate_pre_attention_monokernel()
         if self.cache_method is None:
             if self.use_fbcache:
                 warnings.warn(
@@ -483,23 +560,101 @@ class xFuserArgs:
                 self.cache_method = "teacache"
         if self.pipefusion_parallel_degree > 1 and self.cache_method is not None and self.cache_method != "pipefusion":
             raise ValueError(f"PipeFusion step caching requires --cache_method pipefusion; got {self.cache_method!r}.")
-        if self.cache_method == "pipefusion" and self.pipefusion_parallel_degree <= 1:
-            raise ValueError("--cache_method pipefusion requires --pipefusion_parallel_degree greater than 1.")
+        if self.cache_method == "pipefusion":
+            # NPU pins pipeline_parallel_degree to 1, so PipeFusion's step cache
+            # cannot run there (NPU cache set: teacache/fbcache/dbcache).
+            from xfuser.envs import _is_npu
+
+            if _is_npu():
+                raise ValueError(
+                    "--cache_method pipefusion is not available on NPU (PipeFusion requires "
+                    "pipeline_parallel_degree > 1, which NPU pins to 1); use teacache, "
+                    "fbcache, or dbcache."
+                )
+            if self.pipefusion_parallel_degree <= 1:
+                raise ValueError("--cache_method pipefusion requires --pipefusion_parallel_degree greater than 1.")
+
+    def _validate_compile_flags(self) -> None:
+        # onediff compiles with nexfort (O3), which has no NPU backend.
+        if self.use_onediff:
+            from xfuser.envs import _is_npu
+
+            if _is_npu():
+                raise ValueError(
+                    "--use_onediff (onediff/nexfort compile) is not supported on NPU; use --use_torch_compile instead."
+                )
+
+    def _npu_sparse_attention_value_domain(self) -> None:
+        """NPU value-domain narrowing for the sparse-attention options.
+
+        The Sparge / VSA / SSTA sparse kernels are Triton/AITER ROCm-CUDA-only
+        and their semantics have not been aligned on NPU, so an explicitly
+        requested sparse option is refused. The default-True tuning options
+        (``spargeattn_reorder_sequence`` / ``use_spargeattn_static_block_mask``)
+        are not requests to enable sparsity and stay accepted (inert without a
+        sparse backend). CUDA/ROCm/CPU are unchanged.
+        """
+        from xfuser.envs import _is_npu
+
+        if not _is_npu():
+            return
+        if self.use_ssta_sparse_text_to_image or self.use_sparseattn_head_balance or self.use_spargeattn_head_balance:
+            raise ValueError(
+                "Sparse-attention options (--use_ssta_sparse_text_to_image, "
+                "--use_sparseattn_head_balance / --use_spargeattn_head_balance) "
+                "are not enabled on NPU: the Sparge/VSA/SSTA kernels are "
+                "ROCm/CUDA-only and the sparse-semantics alignment is not "
+                "available on NPU."
+            )
+
+    def _npu_fast_attn_value_domain(self) -> None:
+        """NPU value-domain narrowing for ``--use_fast_attn`` (DiTFastAttn).
+
+        DiTFastAttn's inner ``flash_attn`` kernels are CUDA-only. On NPU the
+        compression path cannot run, so the option is refused explicitly rather
+        than silently falling back to standard attention (which would drop the
+        window/compression semantics the flag asks for). CUDA/ROCm unchanged.
+        """
+        from xfuser.envs import _is_npu
+
+        if self.use_fast_attn and _is_npu():
+            raise ValueError(
+                "--use_fast_attn (DiTFastAttn) is not supported on NPU: its inner "
+                "flash_attn kernels are CUDA-only. Use the standard attention path."
+            )
 
     def _validate_ulysses_a2a(self) -> None:
         if self.ulysses_a2a not in ("default", "sdma"):
             raise ValueError(f"--ulysses_a2a must be default or sdma; got {self.ulysses_a2a!r}")
+        # SDMA copy engines are ROCm-only; the NPU default is the hccl A2A collective.
+        from xfuser.envs import _is_npu
+
+        if self.ulysses_a2a == "sdma" and _is_npu():
+            raise ValueError(
+                "--ulysses_a2a sdma (SDMA copy engines) is ROCm-only and not supported on NPU; "
+                "use --ulysses_a2a default (hccl A2A)."
+            )
+        self.ulysses_sdma_kernel_issue = kernel_issue_setting(self.ulysses_sdma_kernel_issue)
+        # auto, the default, asks for nothing: it applies only where SDMA runs.
         tuning = (
             self.ulysses_sdma_head_groups is not None
-            or self.ulysses_sdma_group_streams
             or self.ulysses_sdma_overlap_qkv
+            or self.ulysses_sdma_kernel_issue == "on"
         )
         if tuning and self.ulysses_a2a != "sdma":
             raise ValueError("--ulysses_sdma_* options need --ulysses_a2a sdma")
         if self.ulysses_sdma_head_groups is not None and self.ulysses_sdma_head_groups < 1:
             raise ValueError("--ulysses_sdma_head_groups must be at least 1")
+        if self.attn2d_row_degree * self.attn2d_col_degree > 1:
+            if self.ulysses_a2a == "sdma":
+                raise ValueError("--ulysses_a2a sdma does not support Attention2D")
+            if self.use_fp8_comms:
+                raise ValueError("--use_fp8_comms does not support Attention2D")
 
     def _resolve_attention_a2a(self) -> None:
+        # The monokernel writes the packed buffers of the active Attention A2A profile.
+        if self.pre_attention_monokernel and self.attention_a2a == "none":
+            self.attention_a2a = "auto"
         config = AttentionA2AConfig(
             profile=self.attention_a2a,
             hadamard=self.attention_a2a_hadamard,
@@ -510,27 +665,84 @@ class xFuserArgs:
         self.attention_a2a = config.profile
         self.attention_a2a_hadamard = config.hadamard
         self.attention_a2a_output = config.output
-        if not config.enabled:
+        if self.pre_attention_monokernel and config.hadamard != "auto":
+            raise ValueError(
+                "--pre_attention_monokernel takes --attention_a2a_hadamard auto (the recipe's placement); "
+                f"got {config.hadamard}"
+            )
+        if not config.any_enabled:
             return
+        option = "--attention_a2a" if config.enabled else "--attention_a2a_output mori"
+        if self.attn2d_row_degree * self.attn2d_col_degree > 1:
+            raise ValueError(f"{option} does not support Attention2D")
+        # The AITER CUDA/ROCm transport is not enabled on NPU.
+        from xfuser.envs import _is_npu
+
+        if _is_npu():
+            raise ValueError(
+                f"{option} is not enabled on NPU: Attention A2A uses the "
+                "AITER CUDA/ROCm quantized-sidestream transport."
+            )
+        if self.pre_attention_monokernel:
+            self._validate_pre_attention_monokernel_backends()
+        if config.enabled:
+            self._validate_attention_a2a_backends(config)
+        if self.use_fp8_comms:
+            raise ValueError(f"{option} and --use_fp8_comms are mutually exclusive")
+        if self.ulysses_a2a == "sdma":
+            raise ValueError(f"{option} and --ulysses_a2a sdma are mutually exclusive")
+        if self.ulysses_degree not in (2, 4, 8):
+            raise ValueError(f"{option} requires --ulysses_degree 2, 4, or 8")
+        effective_batch = (
+            self.batch_size if self.batch_size is not None else len(self.prompt) if isinstance(self.prompt, list) else 1
+        )
+        if effective_batch != 1:
+            raise ValueError(f"{option} currently requires batch size 1")
+        if self.ring_degree != 1:
+            raise ValueError(f"{option} does not support ring parallelism")
+        if self.use_sparseattn_head_balance:
+            raise ValueError(f"{option} does not support sparse-attention head balancing")
+
+    def _scheduled_attention_backends(self) -> list:
+        """Every self-attention backend the run schedules."""
+        if not self.use_hybrid_attn_schedule:
+            return [] if self.attention_backend is None else [self.attention_backend]
+        if self.hybrid_attn_schedule:
+            return self.hybrid_attn_schedule.split(",")
+        return [
+            backend
+            for backend in (self.hybrid_attn_low_precision_backend, self.hybrid_attn_high_precision_backend)
+            if backend is not None
+        ]
+
+    def _validate_pre_attention_monokernel_backends(self) -> None:
+        """The monokernel writes Attention A2A's input hop for a dense MHA v4 recipe, on every step."""
+        for backend in self._scheduled_attention_backends():
+            if sol_input_recipe(backend) is not None:
+                raise ValueError(
+                    f"--pre_attention_monokernel does not run attention backend {backend}: Sol-Attn routes on "
+                    "Attention A2A's input hop, not the monokernel's dense attention. Attention A2A runs it: "
+                    "drop --pre_attention_monokernel and keep --attention_a2a auto"
+                )
+            if not AttentionA2AConfig(profile="auto", output="mori").resolve_for_backend(backend).enabled:
+                raise ValueError(
+                    f"--pre_attention_monokernel does not run attention backend {backend}: it has no Attention A2A "
+                    "input recipe for the monokernel to write. Attention A2A serves only its output: drop "
+                    "--pre_attention_monokernel; --attention_a2a_output mori runs the output hop"
+                )
+
+    def _validate_attention_a2a_backends(self, config: AttentionA2AConfig) -> None:
+        """Resolve the input-hop profile of every attention backend the run schedules.
+
+        Raises for a backend that no enabled hop serves.
+        """
         if self.use_hybrid_attn_schedule:
             if not config.is_auto:
                 raise ValueError(
                     "hybrid attention requires --attention_a2a auto so the A2A "
                     "recipe can follow each scheduled attention backend"
                 )
-            scheduled = []
-            if self.hybrid_attn_schedule:
-                scheduled.extend(self.hybrid_attn_schedule.split(","))
-            else:
-                scheduled.extend(
-                    backend
-                    for backend in (
-                        self.hybrid_attn_low_precision_backend,
-                        self.hybrid_attn_high_precision_backend,
-                    )
-                    if backend is not None
-                )
-            for backend in scheduled:
+            for backend in self._scheduled_attention_backends():
                 config.resolve_for_backend(backend)
         elif config.is_auto:
             if self.attention_backend is None:
@@ -544,21 +756,6 @@ class xFuserArgs:
             )
         else:
             config.resolve_for_backend(self.attention_backend)
-        if self.use_fp8_comms:
-            raise ValueError("--attention_a2a and --use_fp8_comms are mutually exclusive")
-        if self.ulysses_a2a == "sdma":
-            raise ValueError("--attention_a2a and --ulysses_a2a sdma are mutually exclusive")
-        if self.ulysses_degree not in (2, 4, 8):
-            raise ValueError("--attention_a2a requires --ulysses_degree 2, 4, or 8")
-        effective_batch = (
-            self.batch_size if self.batch_size is not None else len(self.prompt) if isinstance(self.prompt, list) else 1
-        )
-        if effective_batch != 1:
-            raise ValueError("--attention_a2a currently requires batch size 1")
-        if self.ring_degree != 1:
-            raise ValueError("--attention_a2a does not support ring parallelism")
-        if self.use_sparseattn_head_balance:
-            raise ValueError("--attention_a2a does not support sparse-attention head balancing")
 
     def _validate_attention_a2a_output(self) -> None:
         if self.attention_a2a_output == "none":
@@ -572,6 +769,36 @@ class xFuserArgs:
             raise ValueError(
                 "--attention_a2a_output mori requires --gemm_quantization built from "
                 f"{', '.join(GEMM_FORMAT_OUTPUT_CODECS)}; got {self.gemm_quantization_spec}"
+            )
+
+    def _validate_pre_attention_monokernel(self) -> None:
+        if not self.pre_attention_monokernel:
+            return
+        gemm = self.gemm_quantization_spec
+        if not (gemm.is_pure("int8") or gemm.is_pure("fp6")):
+            raise ValueError(
+                "--pre_attention_monokernel runs on AITER's INT8 or MXFP6 GEMM in every self-attention: use "
+                f"--gemm_quantization int8 or fp6, got {gemm}. Attention A2A runs other GEMMs: drop "
+                "--pre_attention_monokernel and keep --attention_a2a auto"
+            )
+        if self.enable_sequential_cpu_offload:
+            raise ValueError(
+                "--pre_attention_monokernel does not support --enable_sequential_cpu_offload: "
+                "it reads the Q/K/V weights and norm weights outside the layers' offload hooks"
+            )
+        moved = [
+            option
+            for option, enabled in (
+                ("--enable_model_cpu_offload", self.enable_model_cpu_offload),
+                ("--enable_group_cpu_offload", self.enable_group_cpu_offload),
+                ("--fully_shard_degree > 1", self.fully_shard_degree > 1),
+            )
+            if enabled
+        ]
+        if moved:
+            raise ValueError(
+                f"--pre_attention_monokernel does not support {', '.join(moved)}: it keeps each layer's "
+                "packed column operand by the parameters' addresses, which these free and reuse"
             )
 
     @property
@@ -717,6 +944,22 @@ class xFuserArgs:
         runtime_group.add_argument("--warmup_steps", type=int, default=1, help="Warmup steps in generation.")
         # runtime_group.add_argument("--use_cuda_graph", action="store_true")
         runtime_group.add_argument("--use_parallel_vae", action="store_true")
+        runtime_group.add_argument(
+            "--parallel_vae_impl",
+            choices=("distvae", "sharded"),
+            default="distvae",
+            help="With --use_parallel_vae: DistVAE adapters, or the row-sharded VAE decode (Wan, Qwen-Image, "
+            "Qwen-Image-2.1, HunyuanVideo-1.5, AutoencoderKL and FLUX.2 VAEs only).",
+        )
+        runtime_group.add_argument(
+            "--parallel_vae_halo",
+            choices=("auto", "nccl", "sdma", "sdma_kernel"),
+            default="auto",
+            help="Halo-row transport of --parallel_vae_impl sharded: SDMA copy engines (ROCm; sdma_kernel issues the "
+            "copies from a GPU kernel), NCCL, or auto (sdma_kernel where validated, else sdma, else NCCL). With "
+            "--ulysses_a2a sdma at --ulysses_degree 2, SDMA copies are issued as the Ulysses ones "
+            "(--ulysses_sdma_kernel_issue).",
+        )
         # runtime_group.add_argument("--use_profiler", action="store_true")
         runtime_group.add_argument(
             "--use_torch_compile",
@@ -754,6 +997,7 @@ class xFuserArgs:
                 "E.g. '{\"residual_diff_threshold\": 0.5}'."
             ),
         )
+        _add_spd_args(runtime_group)
         runtime_group.add_argument(
             "--attention_backend",
             type=str,
@@ -786,6 +1030,18 @@ class xFuserArgs:
             type=int,
             default=1,
             help="Ring sequence parallel degree. Used in attention layer.",
+        )
+        parallel_group.add_argument(
+            "--attn2d_row_degree",
+            type=int,
+            default=1,
+            help="Attention2D query-sequence partition count. Combines with Ulysses; requires ring_degree=1.",
+        )
+        parallel_group.add_argument(
+            "--attn2d_col_degree",
+            type=int,
+            default=1,
+            help="Attention2D key/value-sequence partition count. Combines with Ulysses; requires ring_degree=1.",
         )
         parallel_group.add_argument(
             "--shard_dit",
@@ -959,14 +1215,10 @@ class xFuserArgs:
             "--ulysses_sdma_head_groups",
             type=int,
             default=None,
-            help="With --ulysses_a2a sdma: split each rank's heads into this many groups (default 2); a "
+            help="With --ulysses_a2a sdma: split each rank's heads into this many groups (default 2, or 1 "
+            "with 3 K/V heads per rank); a "
             "group attends while later groups' data is still moving, and its output goes back while "
             "later groups attend.",
-        )
-        runtime_group.add_argument(
-            "--ulysses_sdma_group_streams",
-            action="store_true",
-            help="With --ulysses_a2a sdma: attend each head group on a stream of its own.",
         )
         runtime_group.add_argument(
             "--ulysses_sdma_overlap_qkv",
@@ -975,6 +1227,19 @@ class xFuserArgs:
             "support it. Where the QK norm works per head (MiniMax-H3, FLUX.3), Q/K/V are projected one head "
             "group at a time, from a second copy of the Q/K/V weights; where it spans all heads (Wan), Q/K "
             "are sent before V is projected, in one head group. Under CPU offload only the latter applies.",
+        )
+        runtime_group.add_argument(
+            "--ulysses_sdma_kernel_issue",
+            nargs="?",
+            const="on",
+            default="auto",
+            choices=KERNEL_ISSUE_SETTINGS,
+            help="With --ulysses_a2a sdma: who issues the copies. on: a kernel on the compute stream, so that "
+            "CUDA graphs replay them and the transformer keeps its graphs. It needs a transport library built "
+            "with the KFD thunk (a ROCm installation that ships libhsakmt.a) and, without "
+            "XDIT_SDMA_ALLOW_UNTESTED=1, a gfx942 or gfx950 GPU; it fails without them. off: the host. auto: a "
+            "kernel where every rank has such a library and GPU, else the host, with a warning that says why. "
+            "The flag alone means on.",
         )
         runtime_group.add_argument(
             "--use_fp8_comms",
@@ -1098,9 +1363,34 @@ class xFuserArgs:
             action="store_true",
         )
         parser.add_argument(
+            "--parallel_vae_impl",
+            choices=("distvae", "sharded"),
+            default="distvae",
+            help="With --use_parallel_vae: DistVAE adapters, or the row-sharded VAE decode (Wan, Qwen-Image, "
+            "Qwen-Image-2.1, HunyuanVideo-1.5, AutoencoderKL and FLUX.2 VAEs only).",
+        )
+        parser.add_argument(
+            "--parallel_vae_halo",
+            choices=("auto", "nccl", "sdma", "sdma_kernel"),
+            default="auto",
+            help="Halo-row transport of the sharded VAE decode: SDMA copy engines (ROCm; sdma_kernel issues the "
+            "copies from a GPU kernel), NCCL, or auto (sdma_kernel where validated, else sdma, else NCCL). With "
+            "--ulysses_a2a sdma at --ulysses_degree 2, SDMA copies are issued as the Ulysses ones "
+            "(--ulysses_sdma_kernel_issue).",
+        )
+        parser.add_argument(
             "--use_torch_compile",
             action="store_true",
             help="Compile supported model components with torch.compile, including supported parallel configurations.",
+        )
+        parser.add_argument(
+            "--inductor_autotune_reductions",
+            action="store_true",
+            help=(
+                "Let Inductor benchmark the block sizes of each reduction at its first launch. "
+                "By default it takes one heuristic configuration per reduction, so repeated runs "
+                "produce identical outputs."
+            ),
         )
         parser.add_argument(
             "--attention_backend",
@@ -1143,6 +1433,18 @@ class xFuserArgs:
             type=int,
             default=1,
             help="Ring sequence parallel degree. Used in attention layer.",
+        )
+        parser.add_argument(
+            "--attn2d_row_degree",
+            type=int,
+            default=1,
+            help="Attention2D query-sequence partition count. Combines with Ulysses; requires ring_degree=1.",
+        )
+        parser.add_argument(
+            "--attn2d_col_degree",
+            type=int,
+            default=1,
+            help="Attention2D key/value-sequence partition count. Combines with Ulysses; requires ring_degree=1.",
         )
         parser.add_argument(
             "--pipefusion_parallel_degree",
@@ -1383,14 +1685,10 @@ class xFuserArgs:
             "--ulysses_sdma_head_groups",
             type=int,
             default=None,
-            help="With --ulysses_a2a sdma: split each rank's heads into this many groups (default 2); a "
+            help="With --ulysses_a2a sdma: split each rank's heads into this many groups (default 2, or 1 "
+            "with 3 K/V heads per rank); a "
             "group attends while later groups' data is still moving, and its output goes back while "
             "later groups attend.",
-        )
-        parser.add_argument(
-            "--ulysses_sdma_group_streams",
-            action="store_true",
-            help="With --ulysses_a2a sdma: attend each head group on a stream of its own.",
         )
         parser.add_argument(
             "--ulysses_sdma_overlap_qkv",
@@ -1399,6 +1697,19 @@ class xFuserArgs:
             "support it. Where the QK norm works per head (MiniMax-H3, FLUX.3), Q/K/V are projected one head "
             "group at a time, from a second copy of the Q/K/V weights; where it spans all heads (Wan), Q/K "
             "are sent before V is projected, in one head group. Under CPU offload only the latter applies.",
+        )
+        parser.add_argument(
+            "--ulysses_sdma_kernel_issue",
+            nargs="?",
+            const="on",
+            default="auto",
+            choices=KERNEL_ISSUE_SETTINGS,
+            help="With --ulysses_a2a sdma: who issues the copies. on: a kernel on the compute stream, so that "
+            "CUDA graphs replay them and the transformer keeps its graphs. It needs a transport library built "
+            "with the KFD thunk (a ROCm installation that ships libhsakmt.a) and, without "
+            "XDIT_SDMA_ALLOW_UNTESTED=1, a gfx942 or gfx950 GPU; it fails without them. off: the host. auto: a "
+            "kernel where every rank has such a library and GPU, else the host, with a warning that says why. "
+            "The flag alone means on.",
         )
         parser.add_argument(
             "--use_fp8_comms",
@@ -1497,6 +1808,15 @@ class xFuserArgs:
             help=(
                 "MiniMax-H3-Ref2VA image reference sizing: 'max' keeps the model's 2048px short edge; "
                 "'match' scales one reference down to the generation's pixel area without upscaling."
+            ),
+        )
+        parser.add_argument(
+            "--prompt_upsampling",
+            default=False,
+            action="store_true",
+            help=(
+                "Rewrite each prompt with the model's prompt upsampler before generation, on models that have one. "
+                "The upsampler can run code from the Hub; see the model's documentation."
             ),
         )
         parser.add_argument(
@@ -1656,7 +1976,7 @@ class xFuserArgs:
             help="Correct each pooled block of the AITER Sol backends with its leading RANK "
             "terms of Cov(v, k) q, on top of a second-order term on its logit, so a skipped "
             "block stands in for its keys more closely. 0 (default) keeps the block means. "
-            "Not served by aiter_mxfp6_sol.",
+            "Not served by aiter_f6f8_sol, or on gfx942.",
         )
         parser.add_argument(
             "--sol_attn_tau",
@@ -1803,6 +2123,7 @@ class xFuserArgs:
                 "Cache-DiT engines use DBCacheConfig fields; in-tree TeaCache/FBCache accept only residual_diff_threshold."
             ),
         )
+        _add_spd_args(parser)
         return parser
 
     @classmethod
@@ -1842,6 +2163,8 @@ class xFuserArgs:
             )
         if self.use_fp8_text_encoder and "fp8" not in spec.formats:
             raise ValueError("--use_fp8_text_encoder requires a gemm_quantization profile containing FP8.")
+        if self.fp8_text_encoder_backend != "auto" and not self.use_fp8_text_encoder:
+            raise ValueError("fp8_text_encoder_backend applies only with --use_fp8_text_encoder.")
         has_advanced_targets = (
             self.gemm_high_precision_targets != "model"
             or self.gemm_high_precision_module_patterns is not None
@@ -1850,6 +2173,8 @@ class xFuserArgs:
         )
         if has_advanced_targets and not spec.is_tiered:
             raise ValueError("Advanced GEMM target settings require a low/high --gemm_quantization profile.")
+        if self.fp8_gemm_backend != "auto" and not spec.is_pure("fp8"):
+            raise ValueError("fp8_gemm_backend applies only to --gemm_quantization fp8.")
         if self.use_hybrid_gemm_schedule and not spec.is_tiered:
             raise ValueError("Hybrid GEMM scheduling requires a low/high --gemm_quantization profile.")
         if self.hybrid_gemm_schedule is not None and self.num_hybrid_gemm_high_precision_steps is not None:
@@ -1879,81 +2204,19 @@ class xFuserArgs:
         if self.use_hybrid_gemm_schedule and not self.use_fp4_gemms:
             raise ValueError("When use_hybrid_gemm_schedule is True, use_fp4_gemms must be set.")
 
-    def create_config(
-        self,
-    ) -> Tuple["EngineConfig", "InputConfig"]:
-        from xfuser.config.config import (
-            EngineConfig,
-            FastAttnConfig,
-            ParallelConfig,
-            TensorParallelConfig,
-            PipeFusionParallelConfig,
-            SequenceParallelConfig,
-            DataParallelConfig,
-            FullyShardConfig,
-            VaeParallelConfig,
-            ModelConfig,
-            InputConfig,
-            RuntimeConfig,
-        )
-        import torch.distributed
+    def _build_model_config(self) -> "ModelConfig":
+        from xfuser.config.config import ModelConfig
 
-        from xfuser.core.distributed import init_distributed_environment
-        from xfuser.core.distributed.attention_schedule import SolAttnBetaSchedule
-
-        self._validate_gemm_quantization_flags()
-        if self.vae_parallel_size != 0:
-            raise ValueError(
-                "Dedicated VAE ranks are no longer supported. Use --use_parallel_vae with the existing model ranks."
-            )
-        if not torch.distributed.is_initialized():
-            logger.warning("Distributed environment is not initialized. Initializing...")
-            init_distributed_environment()
-        self.world_size = torch.distributed.get_world_size()
-
-        if self.dit_parallel_size == 0 and (not self.use_parallel_vae or self.vae_parallel_size == 0):
-            self.dit_parallel_size = self.world_size
-        assert self.dit_parallel_size + self.vae_parallel_size == self.world_size, (
-            f"DIT parallel size {self.dit_parallel_size} and VAE parallel size {self.vae_parallel_size} must sum to world size {self.world_size}"
-        )
-
-        # Hybrid attention schedule validation
-        if self.use_hybrid_attn_schedule:
-            if self.attention_backend is not None:
-                raise ValueError("When use_hybrid_attn_schedule is True, attention_backend must not be set.")
-            if self.hybrid_attn_schedule is not None:
-                if (
-                    self.hybrid_attn_low_precision_backend is not None
-                    or self.hybrid_attn_high_precision_backend is not None
-                ):
-                    raise ValueError(
-                        "When an explicit hybrid attention schedule is provided, neither hybrid_attn_low_precision_backend nor hybrid_attn_high_precision_backend may be set."
-                    )
-            elif self.hybrid_attn_low_precision_backend is None or self.hybrid_attn_high_precision_backend is None:
-                raise ValueError(
-                    "When use_hybrid_attn_schedule is True, both hybrid_attn_low_precision_backend and "
-                    "hybrid_attn_high_precision_backend must be set."
-                )
-
-        if self.solattn_beta_schedule is not None:
-            # The step count is only known at model setup; check the syntax before loading.
-            SolAttnBetaSchedule.from_spec(
-                self.solattn_beta_schedule,
-                len(self.solattn_beta_schedule.split(",")) if ":" not in self.solattn_beta_schedule else 2,
-            )
-
-        if self.group_offload_low_cpu_mem and not self.enable_group_cpu_offload:
-            raise ValueError(
-                "--group_offload_low_cpu_mem only affects group CPU offload; pass --enable_group_cpu_offload too."
-            )
-
-        model_config = ModelConfig(
+        return ModelConfig(
             model=self.model,
             download_dir=self.download_dir,
             trust_remote_code=self.trust_remote_code,
         )
 
-        runtime_config = RuntimeConfig(
+    def _build_runtime_config(self) -> "RuntimeConfig":
+        from xfuser.config.config import RuntimeConfig
+
+        return RuntimeConfig(
             warmup_steps=self.warmup_steps,
             # use_cuda_graph=self.use_cuda_graph,
             use_hybrid_attn_schedule=self.use_hybrid_attn_schedule,
@@ -1996,15 +2259,27 @@ class xFuserArgs:
                 hadamard=self.attention_a2a_hadamard,
                 output=self.attention_a2a_output,
             ),
+            pre_attention_monokernel=self.pre_attention_monokernel,
             ulysses_a2a=UlyssesA2AConfig(
                 mode=self.ulysses_a2a,
-                head_groups=self.ulysses_sdma_head_groups or 2,
-                group_streams=self.ulysses_sdma_group_streams,
+                head_groups=self.ulysses_sdma_head_groups,
                 overlap_qkv=self.ulysses_sdma_overlap_qkv,
+                kernel_issue=self.ulysses_sdma_kernel_issue,
             ),
         )
 
-        parallel_config = ParallelConfig(
+    def _build_parallel_config(self) -> "ParallelConfig":
+        from xfuser.config.config import (
+            DataParallelConfig,
+            FullyShardConfig,
+            ParallelConfig,
+            PipeFusionParallelConfig,
+            SequenceParallelConfig,
+            TensorParallelConfig,
+            VaeParallelConfig,
+        )
+
+        return ParallelConfig(
             dp_config=DataParallelConfig(
                 dp_degree=self.data_parallel_degree,
                 use_cfg_parallel=self.use_cfg_parallel,
@@ -2013,6 +2288,8 @@ class xFuserArgs:
             sp_config=SequenceParallelConfig(
                 ulysses_degree=self.ulysses_degree,
                 ring_degree=self.ring_degree,
+                attn2d_row_degree=self.attn2d_row_degree,
+                attn2d_col_degree=self.attn2d_col_degree,
                 shard_dit=self.shard_dit,
                 dit_parallel_size=self.dit_parallel_size,
             ),
@@ -2040,7 +2317,10 @@ class xFuserArgs:
             shard_t5_encoder=self.shard_t5_encoder,
         )
 
-        fast_attn_config = FastAttnConfig(
+    def _build_fast_attn_config(self) -> "FastAttnConfig":
+        from xfuser.config.config import FastAttnConfig
+
+        return FastAttnConfig(
             use_fast_attn=self.use_fast_attn,
             n_step=self.num_inference_steps,
             n_calib=self.n_calib,
@@ -2050,14 +2330,20 @@ class xFuserArgs:
             use_cache=self.use_cache,
         )
 
-        engine_config = EngineConfig(
-            model_config=model_config,
-            runtime_config=runtime_config,
-            parallel_config=parallel_config,
-            fast_attn_config=fast_attn_config,
+    def _build_engine_config(self) -> "EngineConfig":
+        from xfuser.config.config import EngineConfig
+
+        return EngineConfig(
+            model_config=self._build_model_config(),
+            runtime_config=self._build_runtime_config(),
+            parallel_config=self._build_parallel_config(),
+            fast_attn_config=self._build_fast_attn_config(),
         )
 
-        input_config = InputConfig(
+    def _build_input_config(self) -> "InputConfig":
+        from xfuser.config.config import InputConfig
+
+        return InputConfig(
             height=self.height,
             width=self.width,
             num_frames=self.num_frames,
@@ -2073,4 +2359,60 @@ class xFuserArgs:
             guidance_scale=self.guidance_scale,
         )
 
-        return engine_config, input_config
+    def create_config(
+        self,
+    ) -> Tuple["EngineConfig", "InputConfig"]:
+        self._validate_gemm_quantization_flags()
+        if self.vae_parallel_size != 0:
+            raise ValueError(
+                "Dedicated VAE ranks are no longer supported. Use --use_parallel_vae with the existing model ranks."
+            )
+
+        import torch.distributed
+
+        from xfuser.core.distributed import init_distributed_environment
+
+        if not torch.distributed.is_initialized():
+            logger.warning("Distributed environment is not initialized. Initializing...")
+            init_distributed_environment()
+        self.world_size = torch.distributed.get_world_size()
+
+        if self.dit_parallel_size == 0 and (not self.use_parallel_vae or self.vae_parallel_size == 0):
+            self.dit_parallel_size = self.world_size
+        assert self.dit_parallel_size + self.vae_parallel_size == self.world_size, (
+            f"DIT parallel size {self.dit_parallel_size} and VAE parallel size {self.vae_parallel_size} must sum to world size {self.world_size}"
+        )
+
+        # Hybrid attention schedule validation
+        if self.use_hybrid_attn_schedule:
+            if self.attention_backend is not None:
+                raise ValueError("When use_hybrid_attn_schedule is True, attention_backend must not be set.")
+            if self.hybrid_attn_schedule is not None:
+                if (
+                    self.hybrid_attn_low_precision_backend is not None
+                    or self.hybrid_attn_high_precision_backend is not None
+                ):
+                    raise ValueError(
+                        "When an explicit hybrid attention schedule is provided, neither hybrid_attn_low_precision_backend nor hybrid_attn_high_precision_backend may be set."
+                    )
+            elif self.hybrid_attn_low_precision_backend is None or self.hybrid_attn_high_precision_backend is None:
+                raise ValueError(
+                    "When use_hybrid_attn_schedule is True, both hybrid_attn_low_precision_backend and "
+                    "hybrid_attn_high_precision_backend must be set."
+                )
+
+        if self.solattn_beta_schedule is not None:
+            from xfuser.core.distributed.attention_schedule import SolAttnBetaSchedule
+
+            # The step count is only known at model setup; check the syntax before loading.
+            SolAttnBetaSchedule.from_spec(
+                self.solattn_beta_schedule,
+                len(self.solattn_beta_schedule.split(",")) if ":" not in self.solattn_beta_schedule else 2,
+            )
+
+        if self.group_offload_low_cpu_mem and not self.enable_group_cpu_offload:
+            raise ValueError(
+                "--group_offload_low_cpu_mem only affects group CPU offload; pass --enable_group_cpu_offload too."
+            )
+
+        return self._build_engine_config(), self._build_input_config()

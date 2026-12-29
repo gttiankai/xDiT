@@ -99,12 +99,19 @@ class xFuserFluxModel(xFuserModel):
         super()._customize_settings(config)
         # PipeFusion runs FLUX.1 in FP16, which AITER_BF16 does not serve.
         if config.pipefusion_parallel_degree <= 1:
-            prefer_mha_v4(self.settings, "auto")
+            prefer_mha_v4(self.settings, "auto", gfx942=True)
 
     def _get_compile_mode(self) -> str:
         if PACKAGES_CHECKER._on_rdna4() or self.config.cache_method:
             return "default"
         return "reduce-overhead"
+
+    def _compiles_vae_decoder(self) -> bool:
+        """Compile the VAE decoder alongside the transformer.
+
+        Measured on the diffusers pipeline only, not the PipeFusion one.
+        """
+        return self.config.pipefusion_parallel_degree <= 1
 
     def _fuses_projections(self) -> bool:
         # A PipeFusion stage holds only its own blocks; RDNA4 is not measured.
@@ -246,7 +253,7 @@ class xFuserFluxKontextModel(xFuserModel):
 
     def _customize_settings(self, config) -> None:
         super()._customize_settings(config)
-        prefer_mha_v4(self.settings, "auto")
+        prefer_mha_v4(self.settings, "auto", gfx942=True)
 
     def _get_compile_mode(self) -> str:
         # One transformer pass per step, so CUDA graphs replay safely; as for FLUX.1.
@@ -408,7 +415,7 @@ class xFuserFlux2Model(xFuserModel):
         super()._customize_settings(config)
         # Measured on the diffusers pipeline only, not the PipeFusion one.
         if config.pipefusion_parallel_degree <= 1:
-            prefer_mha_v4(self.settings, "auto")
+            prefer_mha_v4(self.settings, "auto", gfx942=True)
 
     def _get_compile_mode(self) -> str:
         # CUDA graphs incompatible with cross-step caching, and
@@ -416,6 +423,13 @@ class xFuserFlux2Model(xFuserModel):
         if self.config.cache_method or PACKAGES_CHECKER._on_rdna4():
             return "default"
         return "reduce-overhead"
+
+    def _compiles_vae_decoder(self) -> bool:
+        """Compile the VAE decoder alongside the transformer.
+
+        Measured on the diffusers pipeline only, not the PipeFusion one.
+        """
+        return self.config.pipefusion_parallel_degree <= 1
 
     def _get_compile_dynamic(self, input_args=None) -> Optional[bool]:
         if self.config.pipefusion_parallel_degree > 1 and input_args and input_args.get("input_images"):

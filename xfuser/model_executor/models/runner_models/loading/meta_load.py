@@ -54,7 +54,7 @@ from xfuser.core.utils.checkpoint_io import (
 )
 from xfuser.core.utils.dtype_policy import cast_preserving_fp32_modules
 from xfuser.core.utils.runner_utils import log, rgetattr, _use_aiter_fp8_rdna4
-from xfuser.envs import _is_cuda
+from xfuser.envs import _is_cuda, get_device, get_device_name, get_timing_module
 from .checkpoint import CheckpointManifest, CheckpointRequest
 from .contracts import (
     LoadDeclaration,
@@ -387,7 +387,9 @@ class ModelLoader:
         mode = select_effective_materialization_mode(config, world_size=world_size)
         requested_format, backend = select_runtime_quantization(
             config,
-            aiter_fp8_active=bool(config.use_fp8_gemms and _use_aiter_fp8_rdna4()),
+            aiter_fp8_active=bool(
+                config.use_fp8_gemms and (_use_aiter_fp8_rdna4() or self.backends.aiter_fp8_per_token())
+            ),
             cuda_active=_is_cuda(),
         )
         assert_offload_is_compatible_with_format(
@@ -491,8 +493,12 @@ class ModelLoader:
         """
         return component in self._blockwise_sources
 
-    def plan_eager_blockwise_fallback(self, prepared, targets, wrap_attrs):
-        """Return the component-level local fallback decision."""
+    def plan_eager_blockwise_fallback(self, prepared, targets, wrap_attrs, *, keeps_bf16_off_host):
+        """Return the component-level local fallback decision.
+
+        keeps_bf16_off_host (the adapter's) lets every rank of a multi-rank run fill its own
+        transformer.
+        """
 
         from .format_backends import plan_eager_blockwise_fallback
 
@@ -517,6 +523,7 @@ class ModelLoader:
                 and component_name in declaration.local_meta_transformers
             ),
             offload_requested=offload_requested,
+            keeps_bf16_off_host=keeps_bf16_off_host,
         )
 
     def mark_local_blockwise(self, component) -> None:
@@ -587,7 +594,7 @@ class ModelLoader:
         """Fill all component-level eager blockwise plans before device placement."""
 
         local_rank = get_world_group().local_rank
-        device = f"cuda:{local_rank}"
+        device = get_device(local_rank)
         for name, component in self.model.pipe.components.items():
             if component_names is not None and name not in component_names:
                 continue
@@ -866,7 +873,7 @@ class ModelLoader:
         if world is None or world.world_size <= 1:
             return refusal
         local = 0 if refusal is None else 1
-        n_refused = int(world.all_reduce(torch.tensor([local], device=f"cuda:{world.local_rank}")).item())
+        n_refused = int(world.all_reduce(torch.tensor([local], device=get_device(world.local_rank))).item())
         if n_refused == 0:
             return None
         if refusal is not None:
@@ -924,7 +931,7 @@ class ModelLoader:
         from diffusers.models.model_loading_utils import set_module_tensor_to_device
 
         world = get_world_group()
-        device = f"cuda:{world.local_rank}"
+        device = get_device(world.local_rank)
         strategy = self.model.settings.fsdp_strategy
         for name in strategy:
             component = getattr(self.model.pipe, name, None)
@@ -1248,8 +1255,8 @@ class ModelLoader:
         """
         self._broadcast_load_component(component, component_name, offload)
 
-        if offload and torch.cuda.is_available():
-            dev = f"cuda:{torch.cuda.current_device()}"
+        if offload and get_device_name() in ("cuda", "npu"):
+            dev = get_device(get_world_group().local_rank)
             for buf in component.buffers():
                 if buf.device.type == "cpu":
                     buf.data = buf.data.to(dev)
@@ -1480,8 +1487,9 @@ class _BlockwiseDiskFiller:
             yield
         finally:
             device = torch.device(getattr(self, "device", "cpu"))
-            if device.type == "cuda" and torch.cuda.is_available():
-                torch.cuda.synchronize(device)
+            if device.type in ("cuda", "npu"):
+                # The timing module syncs the device the fill runs on.
+                get_timing_module().synchronize(device)
             # Lazily, because timing must never be the reason a fill fails: callers build this class
             # attribute-by-attribute in places, and a phase tally is not worth an AttributeError.
             phases = getattr(self, "_phase_seconds", None)
