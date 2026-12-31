@@ -1,7 +1,10 @@
 from types import SimpleNamespace
 
+import concurrent.futures
+import copy
 import inspect
 import sys
+import threading
 import types
 
 import pytest
@@ -191,6 +194,182 @@ def test_minimax_h3_wrapper_matches_diffusers_u1(monkeypatch):
     torch.testing.assert_close(actual.audio_sample, expected.audio_sample)
     torch.testing.assert_close(fused_actual.sample, expected.sample)
     torch.testing.assert_close(fused_actual.audio_sample, expected.audio_sample)
+
+
+def _tiny_cached_adaln_models(monkeypatch):
+    from diffusers import MiniMaxH3Transformer3DModel
+
+    from xfuser.core.attention.spec import AttentionBackendType
+    from xfuser.model_executor.models.transformers import transformer_minimax_h3
+    from xfuser.model_executor.models.transformers.transformer_minimax_h3 import (
+        xFuserMiniMaxH3Transformer3DWrapper,
+    )
+
+    monkeypatch.setattr(transformer_minimax_h3, "get_ulysses_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(transformer_minimax_h3, "get_ulysses_parallel_rank", lambda: 0)
+    _patch_minimax_runtime_state(monkeypatch)
+    config = _tiny_config()
+    base = MiniMaxH3Transformer3DModel(**config).eval()
+    wrapped = xFuserMiniMaxH3Transformer3DWrapper(
+        **config,
+        attention_backend=AttentionBackendType.SDPA,
+        use_adaln_cache=True,
+    ).eval()
+    wrapped.load_state_dict(base.state_dict())
+    return base, wrapped
+
+
+def test_minimax_h3_adaln_cache_reuses_identical_timesteps(monkeypatch):
+    base, wrapped = _tiny_cached_adaln_models(monkeypatch)
+    inputs = _tiny_inputs(torch.device("cpu"))
+
+    with torch.no_grad():
+        expected = base(**inputs)
+        first = wrapped(**inputs)
+        second = wrapped(**inputs)
+
+    torch.testing.assert_close(first.sample, expected.sample)
+    torch.testing.assert_close(first.audio_sample, expected.audio_sample)
+    torch.testing.assert_close(second.sample, expected.sample)
+    torch.testing.assert_close(second.audio_sample, expected.audio_sample)
+    assert wrapped.adaln_cache.stats()["misses"] == 1
+    assert wrapped.adaln_cache.stats()["hits"] == 1
+
+
+def test_minimax_h3_adaln_cache_checks_timesteps_and_weights(monkeypatch):
+    base, wrapped = _tiny_cached_adaln_models(monkeypatch)
+    inputs = _tiny_inputs(torch.device("cpu"))
+
+    with torch.no_grad():
+        wrapped(**inputs)
+        changed = copy.deepcopy(inputs)
+        changed["timestep"] = changed["timestep"] + 0.125
+        expected = base(**changed)
+        actual = wrapped(**changed)
+        torch.testing.assert_close(actual.sample, expected.sample)
+        torch.testing.assert_close(actual.audio_sample, expected.audio_sample)
+
+        base.transformer_blocks[0].adaln_proj.linear.weight.add_(0.125)
+        wrapped.transformer_blocks[0].adaln_proj.linear.weight.add_(0.125)
+        expected = base(**inputs)
+        actual = wrapped(**inputs)
+
+    torch.testing.assert_close(actual.sample, expected.sample)
+    torch.testing.assert_close(actual.audio_sample, expected.audio_sample)
+    assert wrapped.adaln_cache.stats()["misses"] == 3
+    assert wrapped.adaln_cache.stats()["hits"] == 0
+
+
+def test_minimax_h3_adaln_cache_recomputes_with_autograd(monkeypatch):
+    _, wrapped = _tiny_cached_adaln_models(monkeypatch)
+    inputs = _tiny_inputs(torch.device("cpu"))
+    with torch.no_grad():
+        wrapped(**inputs)
+
+    wrapped(**inputs).sample.sum().backward()
+
+    assert wrapped.transformer_blocks[0].adaln_proj.linear.weight.grad is not None
+    assert wrapped.norm_out.linear.weight.grad is not None
+    assert wrapped.adaln_cache.stats()["bypasses"] == 1
+
+
+def test_minimax_h3_adaln_cache_supports_runner_inference_tensors(monkeypatch):
+    with torch.inference_mode():
+        base, wrapped = _tiny_cached_adaln_models(monkeypatch)
+        inputs = _tiny_inputs(torch.device("cpu"))
+        expected = base(**inputs)
+        first = wrapped(**inputs)
+        second = wrapped(**inputs)
+
+    assert wrapped.transformer_blocks[0].adaln_proj.linear.weight.is_inference()
+    torch.testing.assert_close(first.sample, expected.sample)
+    torch.testing.assert_close(second.sample, expected.sample)
+    assert wrapped.adaln_cache.stats()["hits"] == 1
+
+
+@pytest.mark.parametrize("ulysses_degree, ring_degree", [(1, 2), (2, 2)])
+def test_sequence_parallel_wrapper_matches_diffusers_with_trailing_pad(
+    monkeypatch, ulysses_degree, ring_degree
+):
+    """Ring-only 和 Ulysses+Ring 的局部分片都应保持原模型的 packed 序列语义。"""
+    diffusers = pytest.importorskip("diffusers")
+    MiniMaxH3Transformer3DModel = getattr(diffusers, "MiniMaxH3Transformer3DModel", None)
+    if MiniMaxH3Transformer3DModel is None:
+        pytest.skip("installed diffusers does not include MiniMax-H3")
+
+    from xfuser.core.attention.spec import AttentionBackendType
+    from xfuser.model_executor.models.transformers import transformer_minimax_h3
+    from xfuser.model_executor.models.transformers.transformer_minimax_h3 import (
+        xFuserMiniMaxH3Transformer3DWrapper,
+    )
+
+    world_size = ulysses_degree * ring_degree
+    local = threading.local()
+    monkeypatch.setattr(transformer_minimax_h3, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(transformer_minimax_h3, "get_sequence_parallel_world_size", lambda: world_size)
+    monkeypatch.setattr(transformer_minimax_h3, "get_sequence_parallel_rank", lambda: local.rank)
+    monkeypatch.setattr(transformer_minimax_h3, "get_ulysses_parallel_world_size", lambda: ulysses_degree)
+    monkeypatch.setattr(transformer_minimax_h3, "get_ulysses_parallel_rank", lambda: 0)
+    _patch_minimax_runtime_state(monkeypatch)
+
+    config = _tiny_config()
+    base = MiniMaxH3Transformer3DModel(**config).eval()
+    wrapped = xFuserMiniMaxH3Transformer3DWrapper(
+        **config,
+        attention_backend=AttentionBackendType.SDPA,
+    ).eval()
+    wrapped.load_state_dict(base.state_dict())
+    models = [wrapped] + [copy.deepcopy(wrapped) for _ in range(world_size - 1)]
+    inputs = _tiny_inputs(torch.device("cpu"), text_tokens=5)
+    with torch.no_grad():
+        expected = base(**inputs)
+
+    num_layers = config["num_layers"]
+    attention_barriers = [threading.Barrier(world_size) for _ in range(num_layers)]
+    attention_inputs = [[None] * world_size for _ in range(num_layers)]
+    attention_calls = [0] * world_size
+
+    def fake_usp(query, key, value, **kwargs):
+        rank = local.rank
+        layer = attention_calls[rank]
+        attention_calls[rank] += 1
+        attention_kwargs = kwargs["attention_kwargs"]
+        assert query.shape[2] == key.shape[2] == value.shape[2] == 128 // world_size
+        assert attention_kwargs["indices_k"] is None
+        assert attention_kwargs["valid_kv_len"] == 65
+        attention_inputs[layer][rank] = (query, key, value)
+        attention_barriers[layer].wait(timeout=30)
+        full_key = torch.cat([attention_inputs[layer][r][1] for r in range(world_size)], dim=2)
+        full_value = torch.cat([attention_inputs[layer][r][2] for r in range(world_size)], dim=2)
+        valid_kv_len = attention_kwargs["valid_kv_len"]
+        full_key = full_key[:, :, :valid_kv_len]
+        full_value = full_value[:, :, :valid_kv_len]
+        return torch.nn.functional.scaled_dot_product_attention(query, full_key, full_value)
+
+    gather_barrier = threading.Barrier(world_size)
+    gather_inputs = [None] * world_size
+
+    class _Group:
+        def all_gather(self, tensor, dim):
+            gather_inputs[local.rank] = tensor
+            gather_barrier.wait(timeout=30)
+            return torch.cat(gather_inputs, dim=dim)
+
+    monkeypatch.setattr(transformer_minimax_h3, "USP", fake_usp)
+    monkeypatch.setattr(transformer_minimax_h3, "get_sp_group", lambda: _Group())
+
+    def run(rank):
+        local.rank = rank
+        with torch.no_grad():
+            return models[rank](**copy.deepcopy(inputs))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=world_size) as executor:
+        actual = list(executor.map(run, range(world_size)))
+
+    assert attention_calls == [num_layers] * world_size
+    for output in actual:
+        torch.testing.assert_close(output.sample, expected.sample)
+        torch.testing.assert_close(output.audio_sample, expected.audio_sample)
 
 
 def test_minimax_h3_padding_alignment():
@@ -813,6 +992,83 @@ def test_minimax_h3_accepts_sage_attention(monkeypatch):
     xFuserMiniMaxH3Model(config)
 
     assert config.attention_backend == "SAGE"
+
+
+def test_minimax_h3_adaln_cache_config(monkeypatch):
+    from xfuser import xFuserArgs
+    from xfuser.model_executor.models.runner_models.minimax_h3 import xFuserMiniMaxH3Model
+
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    config = xFuserArgs(
+        model="MiniMax-H3",
+        task="t2va",
+        use_minimax_h3_adaln_cache=True,
+        minimax_h3_adaln_cache_mb=512,
+    )
+    xFuserMiniMaxH3Model(config)
+    assert config.minimax_h3_adaln_cache_mb == 512
+
+    with pytest.raises(ValueError, match="cache_mb.*nonnegative"):
+        xFuserMiniMaxH3Model(xFuserArgs(model="MiniMax-H3", task="t2va", minimax_h3_adaln_cache_mb=-1))
+    with pytest.raises(ValueError, match="requires eager"):
+        xFuserMiniMaxH3Model(
+            xFuserArgs(
+                model="MiniMax-H3",
+                task="t2va",
+                use_minimax_h3_adaln_cache=True,
+                use_torch_compile=True,
+            )
+        )
+
+
+def test_ref2va_ring_sage_config_supports_hybrid_usp(monkeypatch):
+    from xfuser import xFuserArgs
+    from xfuser.model_executor.models.runner_models.minimax_h3 import (
+        xFuserMiniMaxH3Model,
+        xFuserMiniMaxH3Ref2VAModel,
+    )
+
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    config = xFuserArgs(
+        model="MiniMax-H3-Ref2VA",
+        task="ref2va",
+        attention_backend="sage",
+        ulysses_degree=1,
+        ring_degree=2,
+    )
+    xFuserMiniMaxH3Ref2VAModel(config)
+    assert config.ring_degree == 2
+
+    hybrid = xFuserArgs(
+        model="MiniMax-H3-Ref2VA",
+        task="ref2va",
+        attention_backend="sage",
+        ulysses_degree=2,
+        ring_degree=2,
+    )
+    xFuserMiniMaxH3Ref2VAModel(hybrid)
+    assert (hybrid.ulysses_degree, hybrid.ring_degree) == (2, 2)
+
+    with pytest.raises(ValueError, match="requires --attention_backend sage"):
+        xFuserMiniMaxH3Ref2VAModel(
+            xFuserArgs(
+                model="MiniMax-H3-Ref2VA",
+                task="ref2va",
+                attention_backend="sdpa",
+                ring_degree=2,
+            )
+        )
+    with pytest.raises(ValueError, match="does not support ring_degree"):
+        xFuserMiniMaxH3Model(
+            xFuserArgs(
+                model="MiniMax-H3",
+                task="t2va",
+                attention_backend="sage",
+                ring_degree=2,
+            )
+        )
 
 
 def test_fasth3_rejects_unsupported_attention_backend():

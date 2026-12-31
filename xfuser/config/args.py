@@ -354,6 +354,8 @@ class xFuserArgs:
     use_fbcache: bool = False
     cache_method: Optional[str] = None
     cache_config: Optional[str] = None
+    use_minimax_h3_adaln_cache: bool = False
+    minimax_h3_adaln_cache_mb: int = 256
     # Other arguments
     use_fp8_t5_encoder: bool = False
     shard_t5_encoder: bool = False
@@ -996,6 +998,17 @@ class xFuserArgs:
                 "JSON string of advanced config overrides merged on top of preset defaults. "
                 "E.g. '{\"residual_diff_threshold\": 0.5}'."
             ),
+        )
+        runtime_group.add_argument(
+            "--use_minimax_h3_adaln_cache",
+            action="store_true",
+            help="Reuse exact MiniMax-H3 AdaLN projections for repeated timesteps in eager inference.",
+        )
+        runtime_group.add_argument(
+            "--minimax_h3_adaln_cache_mb",
+            type=int,
+            default=256,
+            help="Per-rank MiniMax-H3 AdaLN projection cache budget in MiB.",
         )
         _add_spd_args(runtime_group)
         runtime_group.add_argument(
@@ -2122,6 +2135,17 @@ class xFuserArgs:
                 'E.g. \'{"residual_diff_threshold": 0.5, "max_warmup_steps": 6}\'. '
                 "Cache-DiT engines use DBCacheConfig fields; in-tree TeaCache/FBCache accept only residual_diff_threshold."
             ),
+        )
+        parser.add_argument(
+            "--use_minimax_h3_adaln_cache",
+            action="store_true",
+            help="Reuse exact MiniMax-H3 AdaLN projections for repeated timesteps in eager inference.",
+        )
+        parser.add_argument(
+            "--minimax_h3_adaln_cache_mb",
+            type=int,
+            default=256,
+            help="Per-rank MiniMax-H3 AdaLN projection cache budget in MiB.",
         )
         _add_spd_args(parser)
         return parser

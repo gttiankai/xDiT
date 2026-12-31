@@ -27,6 +27,7 @@ def _configure_usp(world_size):
     from xfuser.model_executor.layers import usp
 
     usp.PROCESS_GROUP = SimpleNamespace(ULYSSES_PG=dist.group.WORLD)
+    usp.get_ulysses_parallel_group = lambda: dist.group.WORLD
     usp.get_ulysses_parallel_world_size = lambda: world_size
     return usp
 

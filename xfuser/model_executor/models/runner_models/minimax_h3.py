@@ -771,6 +771,11 @@ class xFuserMiniMaxH3Model(MiniMaxH3TextEncoderMixin, xFuserModel):
             getattr(self.pipe, self._transformer_component_name).curve_order_video = True
 
     def _validate_config(self, config) -> None:
+        cache_mb = config.minimax_h3_adaln_cache_mb
+        if type(cache_mb) is not int or cache_mb < 0:
+            raise ValueError("--minimax_h3_adaln_cache_mb must be a nonnegative integer.")
+        if config.use_minimax_h3_adaln_cache and config.use_torch_compile:
+            raise ValueError("MiniMax-H3 exact AdaLN caching currently requires eager execution.")
         if getattr(config, "memory_efficient_sharding", False) and config.fully_shard_degree > 1:
             raise ValueError("MiniMax-H3 does not support memory-efficient FSDP loading.")
         if config.task is None:
@@ -863,6 +868,11 @@ class xFuserMiniMaxH3Model(MiniMaxH3TextEncoderMixin, xFuserModel):
                 "attention backend",
             ),
         }
+        if getattr(self.config, "use_minimax_h3_adaln_cache", False):
+            init_kwargs.update(
+                use_adaln_cache=True,
+                adaln_cache_mb=self.config.minimax_h3_adaln_cache_mb,
+            )
         if self.loader.replicated_broadcast_load():
             transformer = self.loader.load_transformer(
                 xFuserMiniMaxH3Transformer3DWrapper,
@@ -1490,6 +1500,26 @@ class xFuserMiniMaxH3Ref2VAModel(xFuserMiniMaxH3Model):
         },
         valid_tasks=["ref2va"],
     )
+    capabilities = dataclasses.replace(
+        xFuserMiniMaxH3Model.capabilities,
+        ring_degree=True,
+    )
+
+    def _validate_config(self, config) -> None:
+        super()._validate_config(config)
+        if config.ring_degree <= 1:
+            return
+        if set(_selected_attention_backends(config)) != {AttentionBackendType.SAGE}:
+            raise ValueError(
+                "MiniMax-H3 Ref2VA Ring attention currently requires --attention_backend sage "
+                "and does not support a hybrid attention schedule."
+            )
+        if config.fully_shard_degree > 1:
+            raise ValueError("MiniMax-H3 Ref2VA Ring attention does not currently support FSDP.")
+        if config.use_torch_compile:
+            raise ValueError("MiniMax-H3 Ref2VA Ring attention currently requires eager execution.")
+        if config.enable_model_cpu_offload:
+            raise ValueError("MiniMax-H3 Ref2VA Ring attention does not support model CPU offload.")
 
     def _load_model(self):
         from diffusers import ModularPipeline
@@ -1514,6 +1544,13 @@ class xFuserMiniMaxH3Ref2VAModel(xFuserMiniMaxH3Model):
             "attention backend",
         )
 
+        cache_kwargs = {}
+        if getattr(self.config, "use_minimax_h3_adaln_cache", False):
+            cache_kwargs = {
+                "use_adaln_cache": True,
+                "adaln_cache_mb": self.config.minimax_h3_adaln_cache_mb,
+            }
+
         if comfy_dit:
             transformer = self._load_comfy_dit_int8(comfy_dit, attn_backend, xFuserMiniMaxH3Transformer3DWrapper)
         else:
@@ -1522,6 +1559,7 @@ class xFuserMiniMaxH3Ref2VAModel(xFuserMiniMaxH3Model):
                 dtype=torch.bfloat16,
                 **self.loader.checkpoint_request("transformer_ref").from_pretrained_kwargs(),
                 attention_backend=attn_backend,
+                **cache_kwargs,
             )
         pipe.update_components(transformer_ref=transformer)
 
@@ -1546,6 +1584,11 @@ class xFuserMiniMaxH3Ref2VAModel(xFuserMiniMaxH3Model):
         kwargs = {k: v for k, v in cfg.items() if not k.startswith("_")}
         if isinstance(kwargs.get("patch_size"), list):
             kwargs["patch_size"] = tuple(kwargs["patch_size"])
+        if getattr(getattr(self, "config", None), "use_minimax_h3_adaln_cache", False):
+            kwargs.update(
+                use_adaln_cache=True,
+                adaln_cache_mb=self.config.minimax_h3_adaln_cache_mb,
+            )
         with init_empty_weights():
             transformer = wrapper_cls(attention_backend=attn_backend, **kwargs)
         transformer.fuse_qkv_projections()

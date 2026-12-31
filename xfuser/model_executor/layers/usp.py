@@ -75,7 +75,7 @@ _HEAD_BALANCE_BACKENDS = attention_registry.types_where(head_balanced=True)
 
 _FP8_NCCL_NEEDS_VIEW = not version_at_least(torch.__version__, "2.11.0")
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e4m3fnuz, torch.float8_e5m2, torch.float8_e5m2fnuz)
-# XDIT_FP8_COMM=1：Ulysses all-to-all 走独立的 per-token FP8 通信路径（仅开关打开时触发，原 bf16 逻辑不变）。
+# XDIT_FP8_COMM=1：Ulysses all-to-all 与非因果 Sage Ring 使用独立的 per-token FP8 通信路径。
 _FP8_COMM = os.environ.get("XDIT_FP8_COMM", "0").lower() in ("1", "true", "yes", "on")
 _warned_fp8_comms_missing_attn = False
 logger = init_logger(__name__)
@@ -110,8 +110,31 @@ ULYSSES_EXTRA_INPUTS_KEY = "ulysses_extra_inputs"
 
 
 def ring_attn(
-    attention_function, query, key, value, dropout_p=0.0, is_causal=False, joint_attn_kwargs=None, attention_kwargs=None
+    attention_function,
+    query,
+    key,
+    value,
+    dropout_p=0.0,
+    is_causal=False,
+    joint_attn_kwargs=None,
+    attention_kwargs=None,
+    use_fp8_comm=False,
 ):
+    if use_fp8_comm:
+        from xfuser.model_executor.layers.fp8_ring import fp8_ring_attention
+
+        return fp8_ring_attention(
+            attention_function,
+            get_ring_parallel_group(),
+            query,
+            key,
+            value,
+            dropout_p=dropout_p,
+            is_causal=is_causal,
+            joint_attn_kwargs=joint_attn_kwargs,
+            attention_kwargs=attention_kwargs,
+        )
+
     kwargs = {
         "dropout_p": dropout_p,
         "is_causal": is_causal,
@@ -161,7 +184,7 @@ def _sdpa_all_to_all_single(x):
     if _FP8_COMM and x_dtype == torch.bfloat16 and get_ulysses_parallel_world_size() > 1:
         from xfuser.model_executor.layers.fp8_a2a import fp8_all_to_all_single
 
-        return fp8_all_to_all_single(x, PROCESS_GROUP.ULYSSES_PG)
+        return fp8_all_to_all_single(x, get_ulysses_parallel_group())
     x = x.flatten()
     # NCCL does not support FP8 collectives before PyTorch 2.11, view as uint8 (same width) for the transfer.
     if _FP8_NCCL_NEEDS_VIEW and x_dtype in _FP8_DTYPES:
@@ -204,7 +227,7 @@ def _combined_qkv_all_to_all(q, k, v, *extra):
     if _FP8_COMM and not extra and q.dtype == k.dtype == v.dtype == torch.bfloat16:
         from xfuser.model_executor.layers.fp8_a2a import fp8_combined_qkv_all_to_all
 
-        return fp8_combined_qkv_all_to_all(q, k, v, PROCESS_GROUP.ULYSSES_PG)
+        return fp8_combined_qkv_all_to_all(q, k, v, get_ulysses_parallel_group())
 
     n = 3 + len(extra)
     # [n, b, h, s, d]
@@ -334,7 +357,7 @@ def _ft_c_output_all_to_all(x):
     if _FP8_COMM and x.dtype == torch.bfloat16:
         from xfuser.model_executor.layers.fp8_a2a import fp8_output_all_to_all
 
-        return fp8_output_all_to_all(x, PROCESS_GROUP.ULYSSES_PG)
+        return fp8_output_all_to_all(x, get_ulysses_parallel_group())
 
     x = x.permute(2, 0, 1, 3).contiguous()
     x = _sdpa_all_to_all_single(x)
@@ -1377,6 +1400,9 @@ def USP(
             is_causal=is_causal,
             joint_attn_kwargs=joint_attn_kwargs,
             attention_kwargs=attention_kwargs,
+            use_fp8_comm=(
+                _FP8_COMM and hb_backend == AttentionBackendType.SAGE and not is_causal and joint_attn_kwargs is None
+            ),
         )
 
     else:
@@ -1400,6 +1426,9 @@ def USP(
                 is_causal=is_causal,
                 joint_attn_kwargs=joint_attn_kwargs,
                 attention_kwargs=attention_kwargs,
+                use_fp8_comm=(
+                    _FP8_COMM and hb_backend == AttentionBackendType.SAGE and not is_causal and joint_attn_kwargs is None
+                ),
             )
         if not exchange_output:
             return out

@@ -75,6 +75,7 @@ def _ring_worker(rank, world_size, init_method, local_seq_len):
     initialize_model_parallel(ring_degree=world_size, ulysses_degree=1)
     try:
         args = xFuserArgs()
+        args.attention_backend = "SDPA_EFFICIENT"
         args.ulysses_degree = 1
         args.ring_degree = world_size
         engine_config, _ = args.create_config()

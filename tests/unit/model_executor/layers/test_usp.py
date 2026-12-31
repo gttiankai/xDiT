@@ -320,6 +320,30 @@ def test_usp_drops_the_pad_inside_the_ring_step_that_attends_to_it(ring_of_two):
     assert ring_of_two == [_PADDED_LEN // 2, _REAL_LEN - _PADDED_LEN // 2]
 
 
+def test_hybrid_usp_routes_sage_ring_through_fp8_communication(monkeypatch, usp_kv_lens):
+    runtime = usp.get_runtime_state()
+    runtime.attention_backend = AttentionBackendType.SAGE
+    monkeypatch.setattr(usp, "_FP8_COMM", True)
+    monkeypatch.setattr(usp, "get_sequence_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(usp, "get_ulysses_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(usp, "get_ring_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(usp, "_combined_qkv_all_to_all", lambda *tensors: tensors)
+    monkeypatch.setattr(usp, "_ft_c_output_all_to_all", lambda tensor: tensor)
+    calls = []
+
+    def ring_attn(attention_function, query, key, value, **kwargs):
+        calls.append(kwargs)
+        return query
+
+    monkeypatch.setattr(usp, "ring_attn", ring_attn)
+    local = [tensor[:, :, : _PADDED_LEN // 4] for tensor in _padded_qkv()]
+
+    usp.USP(*local, backend=AttentionBackendType.SAGE, combine_qkv_a2a=True)
+
+    assert len(calls) == 1
+    assert calls[0]["use_fp8_comm"] is True
+
+
 def test_usp_refuses_packed_keys_together_with_ring_attention(ring_of_two):
     local = [tensor[:, :, : _PADDED_LEN // 2] for tensor in _padded_qkv()]
     attention_kwargs = {

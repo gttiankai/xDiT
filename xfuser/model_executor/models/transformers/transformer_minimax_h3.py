@@ -7,8 +7,11 @@ from typing import Any
 import torch
 
 from diffusers.models.activations import SwiGLU
+from diffusers.models.modeling_utils import get_parameter_dtype
 from diffusers.models.transformers.transformer_minimax_h3 import (
     MINIMAX_H3_MODALITY_NUM,
+    MiniMaxH3AdaLayerNormModulation,
+    MiniMaxH3AdaLayerNormOut,
     MiniMaxH3Attention,
     MiniMaxH3AttnProcessor,
     MiniMaxH3Transformer3DModel,
@@ -20,10 +23,13 @@ from diffusers.utils import apply_lora_scale
 
 from xfuser.core.distributed import (
     get_runtime_state,
+    get_sequence_parallel_rank,
+    get_sequence_parallel_world_size,
     get_sp_group,
     get_ulysses_parallel_rank,
     get_ulysses_parallel_world_size,
     get_ulysses_parallel_group,
+    model_parallel_is_initialized,
 )
 from xfuser.core.attention import registry as attention_registry
 from xfuser.core.attention.spec import EXACT_KV_TOKENS_KEY, AttentionBackendType, Sparsity
@@ -43,6 +49,7 @@ from xfuser.model_executor.layers.minimax_h3_fused import (
     indexed_gate_add_,
     indexed_scale_shift_,
 )
+from xfuser.model_executor.layers.minimax_h3_adaln_cache import MiniMaxH3AdalnCache
 from xfuser.model_executor.layers import usp_sdma
 from xfuser.model_executor.layers.usp import (
     ULYSSES_EXTRA_INPUTS_KEY,
@@ -150,6 +157,14 @@ def curve_ordered_video_rows(
     return row_order, curve_video_indices
 
 
+def _sequence_parallel_rank_and_world_size() -> tuple[int, int]:
+    """返回主 packed 序列使用的 SP rank；独立调用保留原有 Ulysses 访问方式。"""
+    if model_parallel_is_initialized():
+        return get_sequence_parallel_rank(), get_sequence_parallel_world_size()
+    world_size = get_ulysses_parallel_world_size()
+    return (get_ulysses_parallel_rank() if world_size > 1 else 0), world_size
+
+
 class xFuserMiniMaxH3AttnProcessor(MiniMaxH3AttnProcessor):
     def __init__(
         self,
@@ -212,8 +227,8 @@ class xFuserMiniMaxH3AttnProcessor(MiniMaxH3AttnProcessor):
         if self.dense_for_sol and (backend or get_runtime_state().attention_backend) in SOL_BACKENDS:
             backend = REFINER_DENSE_BACKEND
 
-        use_ulysses = self.use_ulysses_parallel_attention and get_ulysses_parallel_world_size() > 1
-        attention_function = USP if use_ulysses else attention
+        use_usp = self.use_ulysses_parallel_attention and _sequence_parallel_rank_and_world_size()[1] > 1
+        attention_function = USP if use_usp else attention
         attention_args = {
             "dropout_p": 0.0,
             "is_causal": False,
@@ -221,7 +236,7 @@ class xFuserMiniMaxH3AttnProcessor(MiniMaxH3AttnProcessor):
             "head_balance_layer": attn,
             "backend": backend,
         }
-        if use_ulysses:
+        if use_usp:
             attention_args["combine_qkv_a2a"] = True
         hidden_states = attention_function(
             query.transpose(1, 2),
@@ -315,6 +330,32 @@ class xFuserMiniMaxH3SdmaAttnProcessor(xFuserMiniMaxH3AttnProcessor):
         return super().__call__(attn, hidden_states, rotary_emb, attention_mask)
 
 
+class _CachedAdaLNModulation(MiniMaxH3AdaLayerNormModulation):
+    """Read a block's already projected modulation table."""
+
+    def project(self, temb: torch.Tensor) -> torch.Tensor:
+        return torch.cat(super().forward(temb), dim=-1)
+
+    def forward(self, modulation: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return modulation.chunk(6, dim=-1)
+
+
+class _CachedAdaLayerNormOut(MiniMaxH3AdaLayerNormOut):
+    """Read the output norm's already projected modulation table."""
+
+    def project(self, temb: torch.Tensor) -> torch.Tensor:
+        return self.linear(torch.nn.functional.silu(temb).to(get_parameter_dtype(self.linear)))
+
+    def forward(
+        self, hidden_states: torch.Tensor, modulation: torch.Tensor, timestep_indices: torch.Tensor
+    ) -> torch.Tensor:
+        shift, scale = modulation.chunk(2, dim=-1)
+        hidden_states = self.norm(hidden_states)
+        return hidden_states * (1.0 + scale.index_select(0, timestep_indices)) + shift.index_select(
+            0, timestep_indices
+        )
+
+
 class _FusedMiniMaxH3TransformerBlock(MiniMaxH3TransformerBlock):
     def forward(
         self,
@@ -401,6 +442,8 @@ class xFuserMiniMaxH3Transformer3DWrapper(MiniMaxH3Transformer3DModel):
         final_norm_eps: float = 1e-5,
         attention_backend=None,
         enable_fasth3_vsa: bool = False,
+        use_adaln_cache: bool = False,
+        adaln_cache_mb: int = 256,
     ) -> None:
         super().__init__(
             num_attention_heads=num_attention_heads,
@@ -487,6 +530,14 @@ class xFuserMiniMaxH3Transformer3DWrapper(MiniMaxH3Transformer3DModel):
                 )
             )
 
+        self.adaln_cache = MiniMaxH3AdalnCache(adaln_cache_mb * 1024**2 if use_adaln_cache else 0)
+        self._adaln_cache_generation = 0
+        if self.adaln_cache.max_bytes:
+            for block in self.transformer_blocks:
+                # Changing only the Python class preserves every checkpoint key.
+                block.adaln_proj.__class__ = _CachedAdaLNModulation
+            self.norm_out.__class__ = _CachedAdaLayerNormOut
+
         self.register_forward_pre_hook(lambda module, args: get_runtime_state().increment_step_counter())
         # The runner sets this when a selected backend prefers a local token order.
         self.curve_order_video = False
@@ -495,6 +546,54 @@ class xFuserMiniMaxH3Transformer3DWrapper(MiniMaxH3Transformer3DModel):
         self.register_forward_pre_hook(self._order_video_along_curve, with_kwargs=True)
 
     _pad_rows = staticmethod(pad_packed_rows)
+
+    def _invalidate_adaln_cache(self) -> None:
+        self._adaln_cache_generation += 1
+        self.adaln_cache.clear()
+
+    def _apply(self, fn, recurse=True):
+        # The runner creates inference tensors without version counters. Model
+        # moves and loads are the lifecycle boundaries that invalidate them.
+        self._invalidate_adaln_cache()
+        return super()._apply(fn, recurse=recurse)
+
+    def load_state_dict(self, *args, **kwargs):
+        self._invalidate_adaln_cache()
+        return super().load_state_dict(*args, **kwargs)
+
+    @staticmethod
+    def _project_block_modulation(block: torch.nn.Module, temb: torch.Tensor) -> torch.Tensor:
+        from torch.distributed.fsdp import FSDPModule, FullyShardedDataParallel
+
+        block = getattr(block, "_orig_mod", block)
+        if isinstance(block, FullyShardedDataParallel):
+            with FullyShardedDataParallel.summon_full_params(block, recurse=False, writeback=False):
+                return block.adaln_proj.project(temb)
+        if isinstance(block, FSDPModule):
+            block.unshard()
+            try:
+                return block.adaln_proj.project(temb)
+            finally:
+                block.reshard()
+        return block.adaln_proj.project(temb)
+
+    def _modulation(self, timestep: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project or reuse all AdaLN tables for one exact timestep set."""
+        cache = self.adaln_cache
+        modules = tuple(block.adaln_proj for block in self.transformer_blocks) + (self.norm_out,)
+        key = cache.key(self, timestep)
+        cached = cache.lookup(key, modules)
+        if cached is not None:
+            return cached
+
+        temb = self.time_proj(timestep)
+        temb = self.time_embedder(temb.to(self.time_embedder.linear_1.weight.dtype))
+        modulation = (
+            torch.stack([self._project_block_modulation(block, temb) for block in self.transformer_blocks]),
+            self.norm_out.project(temb),
+        )
+        cache.store(key, modules, modulation)
+        return modulation
 
     def _order_video_along_curve(self, module, args, kwargs):
         """Hand the forward its video rows in curve order (see curve_ordered_video_rows).
@@ -647,8 +746,13 @@ class xFuserMiniMaxH3Transformer3DWrapper(MiniMaxH3Transformer3DModel):
         packed_hidden_states = packed_hidden_states.index_copy(1, video_indices, video_embeds.to(text_embeds.dtype))
         packed_hidden_states = packed_hidden_states.index_copy(1, audio_indices, audio_embeds.to(text_embeds.dtype))
 
-        temb = self.time_proj(timestep)
-        temb = self.time_embedder(temb.to(self.time_embedder.linear_1.weight.dtype))
+        if self.adaln_cache.max_bytes:
+            block_modulation, output_modulation = self._modulation(timestep)
+            temb = None
+        else:
+            temb = self.time_proj(timestep)
+            temb = self.time_embedder(temb.to(self.time_embedder.linear_1.weight.dtype))
+            block_modulation = output_modulation = None
 
         (
             packed_hidden_states,
@@ -664,16 +768,17 @@ class xFuserMiniMaxH3Transformer3DWrapper(MiniMaxH3Transformer3DModel):
         )
 
         padded_length = padded_position_ids.shape[0]
+        sequence_parallel_rank, sequence_parallel_world_size = _sequence_parallel_rank_and_world_size()
         ulysses_world_size = get_ulysses_parallel_world_size()
-        ulysses_rank = get_ulysses_parallel_rank()
-        if padded_length % ulysses_world_size:
+        ring_world_size = sequence_parallel_world_size // ulysses_world_size
+        if padded_length % sequence_parallel_world_size:
             raise ValueError(
                 f"MiniMax-H3 padded sequence length {padded_length} must be "
-                f"divisible by Ulysses degree {ulysses_world_size}."
+                f"divisible by sequence-parallel degree {sequence_parallel_world_size}."
             )
 
-        local_sequence_length = padded_length // ulysses_world_size
-        local_start = ulysses_rank * local_sequence_length
+        local_sequence_length = padded_length // sequence_parallel_world_size
+        local_start = sequence_parallel_rank * local_sequence_length
         local_stop = local_start + local_sequence_length
 
         rotary_emb = self.rope(padded_position_ids)
@@ -726,6 +831,12 @@ class xFuserMiniMaxH3Transformer3DWrapper(MiniMaxH3Transformer3DModel):
             cu_seqlens_k = None
             max_seqlen_k = None
 
+        if ring_world_size > 1:
+            # Ring/Sage 按 source rank 裁剪 K/V 的连续后缀，不能把全序列 varlen 索引用于本地分片。
+            indices_k = None
+            cu_seqlens_k = None
+            max_seqlen_k = None
+
         # Text and audio are a few percent and a fraction of a percent of this
         # sequence. Sol-Attn thresholds every KV block against statistics the
         # video blocks set, so their queries would lose the text and audio
@@ -742,18 +853,19 @@ class xFuserMiniMaxH3Transformer3DWrapper(MiniMaxH3Transformer3DModel):
                 "max_seqlen_k": max_seqlen_k,
                 # _pad_rows appends its rows, so the valid keys are the leading
                 # sequence_length rows and nothing beyond them is real.
-                "valid_kv_len": max_seqlen_k,
-                "valid_q_len": max_seqlen_k,
+                "valid_kv_len": sequence_length if pad_amount else None,
+                "valid_q_len": sequence_length if pad_amount else None,
                 EXACT_KV_TOKENS_KEY: exact_tokens,
             }
         )
 
-        for block in self.transformer_blocks:
+        for index, block in enumerate(self.transformer_blocks):
+            condition = block_modulation[index] if block_modulation is not None else temb
             if torch.is_grad_enabled() and self.gradient_checkpointing:
                 packed_hidden_states = self._gradient_checkpointing_func(
                     block,
                     packed_hidden_states,
-                    temb,
+                    condition,
                     adaln_indices,
                     rotary_emb,
                     None,
@@ -761,7 +873,7 @@ class xFuserMiniMaxH3Transformer3DWrapper(MiniMaxH3Transformer3DModel):
             else:
                 packed_hidden_states = block(
                     packed_hidden_states,
-                    temb,
+                    condition,
                     adaln_indices,
                     rotary_emb,
                     None,
@@ -769,13 +881,13 @@ class xFuserMiniMaxH3Transformer3DWrapper(MiniMaxH3Transformer3DModel):
 
         packed_hidden_states = self.norm_out(
             packed_hidden_states,
-            temb,
+            output_modulation if output_modulation is not None else temb,
             local_timestep_indices,
         ).to(self.proj_out.weight.dtype)
         local_video_output = self.proj_out(packed_hidden_states)
         local_audio_output = self.audio_proj_out(packed_hidden_states)
 
-        if ulysses_world_size > 1:
+        if sequence_parallel_world_size > 1:
             video_width = local_video_output.shape[-1]
             packed_output = get_sp_group().all_gather(
                 torch.cat((local_video_output, local_audio_output), dim=-1),

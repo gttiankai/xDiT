@@ -28,7 +28,7 @@ def test_triton_qk_fusion_is_disabled_by_default(monkeypatch):
         calls.append(args)
         return args[0]
 
-    monkeypatch.setattr(h3, "_HAS_FLYDSL", False)
+    monkeypatch.setattr(h3, "has_flydsl", lambda: False)
     monkeypatch.setattr(h3, "fused_qk_norm_rope", unexpected, raising=False)
 
     actual_q, actual_k = processor._norm_rope(attn, query, key, rope)
@@ -49,7 +49,7 @@ def test_opted_in_processor_uses_triton_only_without_flydsl(monkeypatch):
         calls.append((x, weight, cos, sin, eps))
         return x + 1
 
-    monkeypatch.setattr(h3, "_HAS_FLYDSL", False)
+    monkeypatch.setattr(h3, "has_flydsl", lambda: False)
     monkeypatch.setattr(h3, "fused_qk_norm_rope", fused, raising=False)
 
     actual_q, actual_k = processor._norm_rope(attn, query, key, rope)
@@ -69,7 +69,7 @@ def test_opted_in_processor_without_rope_keeps_plain_qk_norm(monkeypatch):
     def unexpected(*args):
         raise AssertionError("QKNormRoPE must not be called without rotary tables")
 
-    monkeypatch.setattr(h3, "_HAS_FLYDSL", False)
+    monkeypatch.setattr(h3, "has_flydsl", lambda: False)
     monkeypatch.setattr(h3, "fused_qk_norm_rope", unexpected, raising=False)
 
     actual_q, actual_k = processor._norm_rope(attn, query, key, None)
